@@ -1,0 +1,479 @@
+import { api } from "../api.js";
+import { formatPercent, parsePercent } from "../money.js";
+import { attempt, el, fill, toast } from "../ui.js";
+
+const PAPER_PRESETS = [
+  { value: "58", label: "58 mm thermal" },
+  { value: "80", label: "80 mm thermal" },
+  { value: "210", label: "A4 (210 mm)" },
+  { value: "custom", label: "Custom width" },
+];
+
+export async function renderSettings(app) {
+  const loaded = await attempt(() =>
+    Promise.all([
+      api.getSettings(),
+      api.getProfile(),
+      api.listStates(),
+      api.listPaymentMethods(false),
+      api.dbStatus(),
+    ]),
+  );
+  if (!loaded) return;
+  const [settings, profile, states, methods, status] = loaded;
+
+  const reload = async (message) => {
+    toast(message);
+    await app.refreshHeader();
+    await renderSettings(app);
+  };
+
+  app.panel.replaceChildren(
+    el("div", { class: "view-header" }, el("h2", {}, "Settings")),
+    el(
+      "p",
+      { class: "muted" },
+      "Changes apply to bills finalized from now on. Finalized bills keep the values they were issued with.",
+    ),
+    el(
+      "div",
+      { class: "settings-grid" },
+      profileSection(profile, states, settings.gst.gst_registration_type, reload),
+      gstSection(settings.gst, reload),
+      numberingSection(settings.numbering, reload),
+      paymentsSection(methods, reload),
+      operationsSection(settings.operations, reload),
+      printSection(settings.print, reload),
+      databaseStatus(status),
+    ),
+  );
+}
+
+function section(title, ...children) {
+  return el("section", { class: "settings-form" }, el("h3", {}, title), ...children);
+}
+
+function field(label, input, hint) {
+  return el(
+    "div",
+    { class: "form-row" },
+    el("label", {}, label),
+    input,
+    hint ? el("small", { class: "muted" }, hint) : null,
+  );
+}
+
+function textInput(value, attrs = {}) {
+  return el("input", { type: "text", value: value ?? "", ...attrs });
+}
+
+function checkbox(checked) {
+  return el("input", { type: "checkbox", checked });
+}
+
+function toggle(input, label) {
+  return el("label", { class: "toggle" }, input, label);
+}
+
+function saveButton(label) {
+  return el("button", { class: "primary", type: "submit" }, label);
+}
+
+function form(onsubmit, ...children) {
+  return el(
+    "form",
+    {
+      onsubmit: (e) => {
+        e.preventDefault();
+        onsubmit();
+      },
+    },
+    ...children,
+  );
+}
+
+// ------------------------------------------------------------ Business profile
+
+function profileSection(profile, states, registration, reload) {
+  const p = profile ?? {};
+  const legal = textInput(p.legal_name, { placeholder: "As on GST registration" });
+  const trade = textInput(p.trade_name, { placeholder: "Name printed on bills (optional)" });
+  const address = el("textarea", { rows: 3 }, p.address ?? "");
+  const state = el(
+    "select",
+    {},
+    el("option", { value: "" }, "— Select state —"),
+    states.map((s) =>
+      el("option", { value: s.code, selected: s.code === p.state_code }, `${s.code} · ${s.name}`),
+    ),
+  );
+  const phone = textInput(p.phone, { inputmode: "tel" });
+  const gstin = textInput(p.gstin, { placeholder: "15 characters", maxlength: 15 });
+  const fssai = textInput(p.fssai_number, { inputmode: "numeric", maxlength: 14 });
+  const sac = textInput(p.sac_code ?? "996331", { inputmode: "numeric", maxlength: 8 });
+  const header = textInput(p.header_text, { placeholder: "Printed above the name (optional)" });
+  const footer = el("textarea", { rows: 2, placeholder: "e.g. Thank you, visit again" }, p.footer_text ?? "");
+
+  const needsGstin = registration !== "unregistered";
+  const missing = [];
+  if (!p.legal_name) missing.push("legal name");
+  if (needsGstin && !p.address) missing.push("address");
+  if (needsGstin && !p.state_code) missing.push("state");
+  if (needsGstin && !p.gstin) missing.push("GSTIN");
+
+  return section(
+    "Business profile",
+    missing.length
+      ? el("p", { class: "warn" }, `Needed before billing: ${missing.join(", ")}.`)
+      : null,
+    form(
+      async () => {
+        const saved = await attempt(() =>
+          api.saveProfile({
+            legal_name: legal.value,
+            trade_name: trade.value,
+            address: address.value,
+            state_code: state.value || null,
+            phone: phone.value,
+            gstin: gstin.value || null,
+            fssai_number: fssai.value,
+            sac_code: sac.value,
+            header_text: header.value,
+            footer_text: footer.value,
+          }),
+        );
+        if (saved) await reload("Business profile saved");
+      },
+      field("Legal name", legal),
+      field("Trade name", trade),
+      field("Address", address),
+      field("State", state),
+      field("Phone", phone),
+      field("GSTIN", gstin, needsGstin ? null : "Not needed for unregistered shops"),
+      field("FSSAI licence", fssai, "14 digits, optional"),
+      field("SAC code", sac, "996331 = restaurant services"),
+      field("Bill header", header),
+      field("Bill footer", footer),
+      el(
+        "p",
+        { class: "muted" },
+        "Saving keeps the earlier version for bills already issued, so reprints show the details they were issued with.",
+      ),
+      saveButton("Save profile"),
+    ),
+  );
+}
+
+// ------------------------------------------------------------------ GST & tax
+
+function gstSection(gst, reload) {
+  const radio = (name, value, checked, label, hint) =>
+    el(
+      "label",
+      { class: "choice" },
+      el("input", { type: "radio", name, value, checked }),
+      el("span", {}, el("strong", {}, label), hint ? el("small", { class: "muted" }, hint) : null),
+    );
+  const rate = textInput(String(gst.gst_rate_bps / 100), { inputmode: "decimal" });
+  const split = checkbox(gst.gst_split_cgst_sgst);
+  const roundOff = checkbox(gst.round_off_enabled);
+  const regularOnly = el("div", {});
+
+  const node = form(
+    async () => {
+      const registration = node.querySelector("input[name=gst-registration]:checked").value;
+      const mode = node.querySelector("input[name=gst-mode]:checked")?.value ?? null;
+      const regular = registration === "regular";
+      if (regular && !mode) return toast("Choose whether menu prices include GST", "error");
+      const bps = regular ? parsePercent(rate.value) : gst.gst_rate_bps;
+      if (bps === null) return toast("Enter the GST rate as a percent, e.g. 5", "error");
+      const done = await attempt(() =>
+        api.saveGstSettings({
+          gst_registration_type: registration,
+          gst_price_mode: mode,
+          gst_rate_bps: bps,
+          gst_split_cgst_sgst: split.checked,
+          round_off_enabled: roundOff.checked,
+        }),
+      );
+      if (done !== undefined) await reload("GST settings saved");
+    },
+    el(
+      "fieldset",
+      {
+        onchange: () => {
+          const regular = node.querySelector("input[name=gst-registration]:checked").value === "regular";
+          regularOnly.hidden = !regular;
+        },
+      },
+      el("legend", {}, "GST registration"),
+      radio("gst-registration", "regular", gst.gst_registration_type === "regular", "Regular", "Charges GST; issues tax invoices"),
+      radio("gst-registration", "composition", gst.gst_registration_type === "composition", "Composition", "No GST on bills; issues bills of supply"),
+      radio("gst-registration", "unregistered", gst.gst_registration_type === "unregistered", "Not registered", "No GST; plain bills"),
+    ),
+    regularOnly,
+    toggle(roundOff, "Round the grand total to the nearest rupee"),
+    saveButton("Save GST settings"),
+  );
+
+  fill(
+    regularOnly,
+    gst.gst_registration_type === "regular" && !gst.gst_price_mode
+      ? el("p", { class: "warn" }, "Choose a price mode. Bills can't be finalized until you do.")
+      : null,
+    el(
+      "fieldset",
+      {},
+      el("legend", {}, "Menu prices are"),
+      radio("gst-mode", "tax_exclusive", gst.gst_price_mode === "tax_exclusive", "Tax exclusive", "GST is added on top of menu prices"),
+      radio("gst-mode", "tax_inclusive", gst.gst_price_mode === "tax_inclusive", "Tax inclusive", "Menu prices already include GST"),
+    ),
+    field("GST rate (%)", rate),
+    toggle(split, "Split GST into CGST and SGST (intra-state)"),
+  );
+  regularOnly.hidden = gst.gst_registration_type !== "regular";
+
+  return section("GST & tax", node);
+}
+
+// ------------------------------------------------------------ Bill numbering
+
+function numberingSection(numbering, reload) {
+  const prefix = textInput(numbering.prefix, { maxlength: 8, placeholder: "e.g. INV/ (optional)" });
+  const reset = el(
+    "select",
+    {},
+    [
+      ["financial_year", "Every financial year (1 April)"],
+      ["calendar_year", "Every calendar year (1 January)"],
+      ["never", "Never"],
+    ].map(([value, label]) => el("option", { value, selected: numbering.reset === value }, label)),
+  );
+  const digits = el("input", { type: "number", min: 1, max: 10, value: numbering.digits });
+  const example = el("strong", {});
+
+  const current = () => ({
+    prefix: prefix.value.trim(),
+    reset: reset.value,
+    digits: Number(digits.value),
+  });
+  const updateExample = async () => {
+    try {
+      const sample = await api.previewBillNumber(current());
+      example.textContent = sample;
+      example.className = sample.length > 16 ? "bad" : "";
+      if (sample.length > 16) example.textContent += " (too long: max 16)";
+    } catch (err) {
+      example.textContent = String(err);
+    }
+  };
+  for (const input of [prefix, reset, digits]) input.addEventListener("input", updateExample);
+  updateExample();
+
+  return section(
+    "Bill numbering",
+    form(
+      async () => {
+        const done = await attempt(() => api.saveBillNumbering(current()));
+        if (done !== undefined) await reload("Bill numbering saved");
+      },
+      field("Prefix", prefix, "Letters, digits, / and -"),
+      field("Restart numbering", reset),
+      field("Serial digits", digits),
+      el("p", {}, "First bill would be: ", example),
+      saveButton("Save numbering"),
+    ),
+  );
+}
+
+// ------------------------------------------------------------ Payment methods
+
+function paymentsSection(methods, reload) {
+  const rows = methods.map((m) => {
+    const label = textInput(m.label);
+    const asks = checkbox(m.asks_cash_tendered);
+    const enabled = checkbox(m.enabled);
+    return el(
+      "tr",
+      {},
+      el("td", {}, label),
+      el("td", { class: "center" }, asks),
+      el("td", { class: "center" }, enabled),
+      el(
+        "td",
+        {},
+        el(
+          "button",
+          {
+            class: "small",
+            type: "button",
+            onclick: async () => {
+              const done = await attempt(() =>
+                api.updatePaymentMethod(m.code, label.value, asks.checked, enabled.checked),
+              );
+              if (done !== undefined) await reload(`${label.value.trim()} saved`);
+            },
+          },
+          "Save",
+        ),
+      ),
+    );
+  });
+
+  const newLabel = textInput("", { placeholder: "e.g. Wallet, Credit" });
+  const newAsks = checkbox(false);
+
+  return section(
+    "Payment methods",
+    el(
+      "table",
+      { class: "list compact" },
+      el(
+        "thead",
+        {},
+        el("tr", {}, el("th", {}, "Name"), el("th", {}, "Ask amount received"), el("th", {}, "On"), el("th", {})),
+      ),
+      el("tbody", {}, rows),
+    ),
+    form(
+      async () => {
+        const code = await attempt(() => api.addPaymentMethod(newLabel.value, newAsks.checked));
+        if (code) await reload("Payment method added");
+      },
+      el("div", { class: "form-row inline" }, newLabel, toggle(newAsks, "Ask amount received"), saveButton("Add")),
+    ),
+    el("p", { class: "muted" }, "Methods used on bills can't be deleted; turn them off instead."),
+  );
+}
+
+// -------------------------------------------------------------- Order options
+
+function operationsSection(ops, reload) {
+  const dineIn = checkbox(ops.dine_in_enabled);
+  const takeaway = checkbox(ops.takeaway_enabled);
+  const reason = checkbox(ops.cancel_reason_required);
+  const kot = checkbox(ops.kot_enabled);
+  return section(
+    "Order options",
+    form(
+      async () => {
+        if (!dineIn.checked && !takeaway.checked)
+          return toast("Keep at least one of dine-in or takeaway on", "error");
+        const done = await attempt(() =>
+          api.saveOperationSettings({
+            dine_in_enabled: dineIn.checked,
+            takeaway_enabled: takeaway.checked,
+            cancel_reason_required: reason.checked,
+            kot_enabled: kot.checked,
+          }),
+        );
+        if (done !== undefined) await reload("Order options saved");
+      },
+      toggle(dineIn, "Dine-in (tables)"),
+      toggle(takeaway, "Takeaway"),
+      toggle(reason, "Require a reason to cancel an order with items"),
+      toggle(kot, "Kitchen order tickets (KOT)"),
+      saveButton("Save order options"),
+    ),
+  );
+}
+
+// ------------------------------------------------------------------- Printing
+
+function printSection(print, reload) {
+  const presetValue = PAPER_PRESETS.some((p) => p.value === String(print.paper_width_mm))
+    ? String(print.paper_width_mm)
+    : "custom";
+  const width = el("input", { type: "number", min: 40, max: 300, value: print.paper_width_mm });
+  const widthRow = field("Paper width (mm)", width);
+  const preset = el(
+    "select",
+    {
+      onchange: (e) => {
+        widthRow.hidden = e.target.value !== "custom";
+        if (e.target.value !== "custom") width.value = e.target.value;
+      },
+    },
+    PAPER_PRESETS.map((p) => el("option", { value: p.value, selected: p.value === presetValue }, p.label)),
+  );
+  widthRow.hidden = presetValue !== "custom";
+
+  const number = (value, min, max) => el("input", { type: "number", min, max, value });
+  const font = number(print.font_size_pt, 6, 20);
+  const margin = number(print.margin_mm, 0, 25);
+  const billCopies = number(print.bill_copies, 1, 5);
+  const kotCopies = number(print.kot_copies, 1, 5);
+  const showCustomer = checkbox(print.show_customer);
+  const showSac = checkbox(print.show_sac);
+  const showFooter = checkbox(print.show_footer);
+  const duplicate = checkbox(print.mark_duplicate);
+
+  return section(
+    "Printing",
+    el(
+      "p",
+      { class: "muted" },
+      "Bills and KOTs print through Windows printing. Pick the printer in the print dialog; set the same paper size in the printer's driver.",
+    ),
+    form(
+      async () => {
+        const done = await attempt(() =>
+          api.savePrintSettings({
+            paper_width_mm: Number(width.value),
+            font_size_pt: Number(font.value),
+            margin_mm: Number(margin.value),
+            show_customer: showCustomer.checked,
+            show_sac: showSac.checked,
+            show_footer: showFooter.checked,
+            mark_duplicate: duplicate.checked,
+            bill_copies: Number(billCopies.value),
+            kot_copies: Number(kotCopies.value),
+          }),
+        );
+        if (done !== undefined) await reload("Print settings saved");
+      },
+      field("Paper", preset),
+      widthRow,
+      field("Font size (pt)", font),
+      field("Margin (mm)", margin),
+      field("Bill copies", billCopies),
+      field("KOT copies", kotCopies),
+      toggle(showCustomer, "Print customer details when entered"),
+      toggle(showSac, "Print SAC code"),
+      toggle(showFooter, "Print footer text"),
+      toggle(duplicate, "Mark reprints as DUPLICATE"),
+      saveButton("Save print settings"),
+    ),
+  );
+}
+
+// ------------------------------------------------------------ Database status
+
+function databaseStatus(status) {
+  const rows = status.error
+    ? [
+        ["State", status.error, "bad"],
+        ["File", status.path ?? "—"],
+      ]
+    : [
+        ["State", "Connected", "good"],
+        ["File", status.path],
+        ["Schema version", String(status.schema_version)],
+        ["SQLite", status.sqlite_version],
+        ["GST mode", status.gst_price_mode ? status.gst_price_mode.replace("_", " ") : "Not chosen"],
+        ["GST rate", formatPercent(status.gst_rate_bps)],
+      ];
+  return el(
+    "section",
+    { class: "status" },
+    el("h3", {}, "Database status"),
+    el(
+      "dl",
+      {},
+      rows.flatMap(([label, value, cls]) => [
+        el("dt", {}, label),
+        el("dd", { class: cls ?? null }, value),
+      ]),
+    ),
+  );
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Restaurent POS</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <h1>Restaurent POS</h1>
+      <nav class="tabs" role="tablist" id="tabs"></nav>
+      <div class="status-badge" id="status-badge" aria-live="polite">Loading…</div>
+    </header>
+    <main>
+      <section id="panel" class="panel" role="tabpanel"></section>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="print-root" aria-hidden="true"></div>
+    <style id="print-page"></style>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
