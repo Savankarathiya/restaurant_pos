@@ -1,4 +1,5 @@
 mod billing;
+mod dashboard;
 mod floor;
 mod kot;
 mod menu;
@@ -9,6 +10,7 @@ mod schema;
 mod settings;
 
 pub use billing::*;
+pub use dashboard::*;
 pub use floor::*;
 pub use kot::*;
 pub use menu::*;

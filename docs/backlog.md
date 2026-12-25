@@ -57,5 +57,4 @@ should be configurable per restaurant when it is built.
 
 ## Later slices (not started)
 
-- Dashboard (sales and GST summaries)
 - Aggregator intake (Swiggy/Zomato orders, menu item mapping)

@@ -3,6 +3,7 @@ import { formatPercent } from "./money.js";
 import { el, formatTime } from "./ui.js";
 import { renderWelcome } from "./views/backup.js";
 import { renderBillDetail, renderBills } from "./views/bills.js";
+import { renderDashboard } from "./views/dashboard.js";
 import { renderFloor } from "./views/floor.js";
 import { renderMenu } from "./views/menu.js";
 import { renderOrders } from "./views/orders.js";
@@ -23,6 +24,7 @@ const TABS = [
   { id: "orders", label: "Orders", render: renderOrders },
   { id: "menu", label: "Menu", render: renderMenu },
   { id: "bills", label: "Bills", render: renderBills },
+  { id: "dashboard", label: "Dashboard", render: renderDashboard },
   { id: "aggregators", label: "Aggregators", render: (app) => renderStub(app, "Aggregators") },
   { id: "settings", label: "Settings", render: renderSettings },
 ];

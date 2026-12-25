@@ -60,6 +60,11 @@ export const api = {
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
   printBill: (billId) => invoke("print_bill", { billId }),
 
+  dashboardPeriods: () => invoke("dashboard_periods"),
+  dashboardReport: (from, to) => invoke("dashboard_report", { from, to }),
+  exportDashboardRegister: (from, to, path, format) =>
+    invoke("export_dashboard_register", { from, to, path, format }),
+
   backupStatus: () => invoke("backup_status"),
   backupSetUp: (password) => invoke("backup_set_up", { password }),
   backupUnlock: (secret) => invoke("backup_unlock", { secret }),

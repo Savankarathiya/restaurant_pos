@@ -2,6 +2,7 @@ pub mod backup;
 pub mod db;
 pub mod gst;
 pub mod gstin;
+pub mod register;
 pub mod time;
 
 use backup::{BackupKind, BackupService, SystemSecretStore};
@@ -454,6 +455,41 @@ fn list_bills(state: State<'_, AppState>, limit: i64) -> CmdResult<Vec<db::BillL
 }
 
 #[tauri::command]
+fn dashboard_periods() -> CmdResult<db::DashboardPeriods> {
+    db::dashboard_periods(&time::now_kolkata()).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn dashboard_report(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> CmdResult<db::DashboardReport> {
+    with_db(&state, |conn| db::dashboard_report(conn, &from, &to))
+}
+
+#[tauri::command]
+fn export_dashboard_register(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    path: String,
+    format: String,
+) -> CmdResult<()> {
+    with_db(&state, |conn| {
+        let report = db::dashboard_report(conn, &from, &to)?;
+        let path = Path::new(&path);
+        match format.as_str() {
+            "excel" => register::write_excel(path, &report),
+            "pdf" => register::write_pdf(path, &report),
+            _ => Err(db::DbError::Invalid(
+                "export format must be excel or pdf".into(),
+            )),
+        }
+    })
+}
+
+#[tauri::command]
 fn get_bill_detail(state: State<'_, AppState>, bill_id: i64) -> CmdResult<db::BillDetail> {
     with_db(&state, |conn| db::get_bill_detail(conn, bill_id))
 }
@@ -645,6 +681,9 @@ pub fn run() {
             cancel_session,
             list_bills,
             get_bill_detail,
+            dashboard_periods,
+            dashboard_report,
+            export_dashboard_register,
             backup_status,
             backup_set_up,
             backup_unlock,
