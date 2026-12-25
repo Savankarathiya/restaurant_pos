@@ -243,11 +243,13 @@ pub struct OperationSettings {
     pub takeaway_enabled: bool,
     pub cancel_reason_required: bool,
     pub kot_enabled: bool,
+    pub split_payment_enabled: bool,
 }
 
 pub fn load_operation_settings(conn: &Connection) -> Result<OperationSettings> {
     Ok(conn.query_row(
-        "SELECT dine_in_enabled, takeaway_enabled, cancel_reason_required, kot_enabled
+        "SELECT dine_in_enabled, takeaway_enabled, cancel_reason_required, kot_enabled,
+                split_payment_enabled
          FROM shop_settings WHERE id = 1",
         [],
         |row| {
@@ -256,6 +258,7 @@ pub fn load_operation_settings(conn: &Connection) -> Result<OperationSettings> {
                 takeaway_enabled: row.get(1)?,
                 cancel_reason_required: row.get(2)?,
                 kot_enabled: row.get(3)?,
+                split_payment_enabled: row.get(4)?,
             })
         },
     )?)
@@ -269,13 +272,15 @@ pub fn save_operation_settings(
     require_timestamp(now)?;
     conn.execute(
         "UPDATE shop_settings
-         SET dine_in_enabled = ?1, takeaway_enabled = ?2, cancel_reason_required = ?3, kot_enabled = ?4
+         SET dine_in_enabled = ?1, takeaway_enabled = ?2, cancel_reason_required = ?3, kot_enabled = ?4,
+             split_payment_enabled = ?5
          WHERE id = 1",
         params![
             settings.dine_in_enabled,
             settings.takeaway_enabled,
             settings.cancel_reason_required,
             settings.kot_enabled,
+            settings.split_payment_enabled,
         ],
     )?;
     touch(conn, now)

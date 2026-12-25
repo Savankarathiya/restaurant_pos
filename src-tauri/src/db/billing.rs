@@ -1,15 +1,33 @@
 use super::{
     current_profile, get_payment_method, invalid, list_order_lines, load_bill_numbering,
-    load_gst_settings, release_table, require_open_session, require_timestamp,
-    session_line_totals, DbError, OrderLine, Result, SessionKind, AGGREGATOR_PAYMENT,
-    MAX_BILL_NUMBER_LEN,
+    load_gst_settings, load_operation_settings, release_table, require_open_session,
+    require_timestamp, session_line_totals, DbError, OrderLine, Result, SessionKind,
+    AGGREGATOR_PAYMENT, MAX_BILL_NUMBER_LEN,
 };
 use crate::gst::{self, BillTotals, Discount, GstRegistration, TaxMode};
 use crate::gstin;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-/// How a restaurant bill is paid: one configured payment method per bill.
+/// One payment on a bill. A bill may have several when split payment is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentPart {
+    pub method: String,
+    pub amount_paise: i64,
+    pub cash_tendered_paise: Option<i64>,
+}
+
+/// A stored payment, with the method's label as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BillPayment {
+    pub method: String,
+    pub label: String,
+    pub amount_paise: i64,
+    pub cash_tendered_paise: Option<i64>,
+    pub change_paise: Option<i64>,
+}
+
+/// How a restaurant bill is paid with a single method for the full total.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Payment {
     pub method: String,
@@ -91,10 +109,12 @@ pub struct Bill {
     pub session_id: i64,
     pub finalized_at: String,
     pub gst_registration_type: GstRegistration,
+    /// First payment method. `payment_label` lists every method when split.
     pub payment_method: String,
     pub payment_label: String,
     pub cash_tendered_paise: Option<i64>,
     pub change_paise: Option<i64>,
+    pub payments: Vec<BillPayment>,
     pub profile_id: Option<i64>,
     pub customer: Option<Customer>,
     pub totals: BillTotals,
@@ -126,17 +146,32 @@ struct NewBill<'a> {
     session_id: i64,
     totals: &'a BillTotals,
     registration: GstRegistration,
-    payment_method: &'a str,
-    cash_tendered_paise: Option<i64>,
-    change_paise: Option<i64>,
+    payments: &'a [StoredPayment],
     profile_id: Option<i64>,
     customer: Option<Customer>,
+}
+
+struct StoredPayment {
+    method: String,
+    amount_paise: i64,
+    cash_tendered_paise: Option<i64>,
+    change_paise: Option<i64>,
 }
 
 fn insert_bill(conn: &Connection, new: NewBill<'_>, now: &str) -> Result<Bill> {
     let bill_number = next_bill_number(conn, now)?;
     let t = new.totals;
     let c = new.customer.clone().unwrap_or_default();
+    let first = new
+        .payments
+        .first()
+        .ok_or_else(|| DbError::Invalid("a bill needs a payment".into()))?;
+    // A single payment keeps the cash figures on the bill itself, as before.
+    let (bill_tendered, bill_change) = if new.payments.len() == 1 {
+        (first.cash_tendered_paise, first.change_paise)
+    } else {
+        (None, None)
+    };
     conn.execute(
         "INSERT INTO bills (
             bill_number, session_id, finalized_at, gst_registration_type, tax_mode, gst_rate_bps,
@@ -164,9 +199,9 @@ fn insert_bill(conn: &Connection, new: NewBill<'_>, now: &str) -> Result<Bill> {
             t.sgst,
             t.round_off,
             t.grand_total,
-            new.payment_method,
-            new.cash_tendered_paise,
-            new.change_paise,
+            first.method,
+            bill_tendered,
+            bill_change,
             new.profile_id,
             c.name,
             c.phone,
@@ -175,6 +210,21 @@ fn insert_bill(conn: &Connection, new: NewBill<'_>, now: &str) -> Result<Bill> {
         ],
     )?;
     let id = conn.last_insert_rowid();
+    for (index, payment) in new.payments.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO bill_payments
+                (bill_id, payment_method, amount_paise, cash_tendered_paise, change_paise, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                payment.method,
+                payment.amount_paise,
+                payment.cash_tendered_paise,
+                payment.change_paise,
+                index as i64 + 1
+            ],
+        )?;
+    }
     conn.execute(
         "UPDATE order_sessions SET status = 'billed', closed_at = ?2 WHERE id = ?1",
         params![new.session_id, now],
@@ -247,6 +297,32 @@ pub fn finalize_bill_with_customer(
     customer: &Customer,
     now: &str,
 ) -> Result<Bill> {
+    finalize_bill_with_payments(
+        conn,
+        session_id,
+        discount,
+        adjustments_paise,
+        &[PaymentPart {
+            method: payment.method,
+            amount_paise: 0,
+            cash_tendered_paise: payment.cash_tendered_paise,
+        }],
+        customer,
+        now,
+    )
+}
+
+/// Finalizes with one or more payments. A single payment may leave
+/// `amount_paise` at 0, which means the full grand total.
+pub fn finalize_bill_with_payments(
+    conn: &Connection,
+    session_id: i64,
+    discount: Discount,
+    adjustments_paise: i64,
+    payments: &[PaymentPart],
+    customer: &Customer,
+    now: &str,
+) -> Result<Bill> {
     require_timestamp(now)?;
     let customer = customer.normalized()?;
     let tx = conn.unchecked_transaction()?;
@@ -265,37 +341,14 @@ pub fn finalize_bill_with_customer(
         ));
     }
 
-    let method = get_payment_method(&tx, &payment.method)?;
-    if method.system {
-        return invalid(format!("{} payment is only for aggregator sales", method.label));
-    }
-    if !method.enabled {
-        return invalid(format!("{} payments are turned off in Settings", method.label));
-    }
-    let change = match (method.asks_cash_tendered, payment.cash_tendered_paise) {
-        (true, None) => return invalid(format!("enter the amount received for {}", method.label)),
-        (true, Some(tendered)) if tendered < totals.grand_total => {
-            return invalid(format!(
-                "amount received ({tendered} paise) is less than the grand total ({} paise)",
-                totals.grand_total
-            ))
-        }
-        (true, Some(tendered)) => Some(tendered - totals.grand_total),
-        (false, Some(_)) => {
-            return invalid(format!("{} doesn't take an amount received", method.label))
-        }
-        (false, None) => None,
-    };
-
+    let stored = check_payments(&tx, payments, totals.grand_total)?;
     let bill = insert_bill(
         &tx,
         NewBill {
             session_id,
             totals: &totals,
             registration,
-            payment_method: &method.code,
-            cash_tendered_paise: payment.cash_tendered_paise,
-            change_paise: change,
+            payments: &stored,
             profile_id: profile.map(|p| p.id),
             customer,
         },
@@ -303,6 +356,66 @@ pub fn finalize_bill_with_customer(
     )?;
     tx.commit()?;
     Ok(bill)
+}
+
+fn check_payments(conn: &Connection, payments: &[PaymentPart], grand_total: i64) -> Result<Vec<StoredPayment>> {
+    if payments.is_empty() {
+        return invalid("choose a payment method");
+    }
+    if payments.len() > 1 && !load_operation_settings(conn)?.split_payment_enabled {
+        return invalid("split payment is turned off in Settings");
+    }
+    let mut stored = Vec::new();
+    let mut seen = Vec::new();
+    for (index, part) in payments.iter().enumerate() {
+        let method = get_payment_method(conn, &part.method)?;
+        if method.system {
+            return invalid(format!("{} payment is only for aggregator sales", method.label));
+        }
+        if !method.enabled {
+            return invalid(format!("{} payments are turned off in Settings", method.label));
+        }
+        if seen.iter().any(|code| code == &method.code) {
+            return invalid(format!("{} is already used on this bill", method.label));
+        }
+        seen.push(method.code.clone());
+        let amount = if payments.len() == 1 && part.amount_paise == 0 {
+            grand_total
+        } else {
+            part.amount_paise
+        };
+        if amount <= 0 {
+            return invalid(format!("enter an amount for {}", method.label));
+        }
+        let change = match (method.asks_cash_tendered, part.cash_tendered_paise) {
+            (true, None) => return invalid(format!("enter the amount received for {}", method.label)),
+            (true, Some(tendered)) if tendered < amount => {
+                return invalid(format!(
+                    "amount received for {} ({tendered} paise) is less than {} paise",
+                    method.label, amount
+                ))
+            }
+            (true, Some(tendered)) => Some(tendered - amount),
+            (false, Some(_)) => {
+                return invalid(format!("{} doesn't take an amount received", method.label))
+            }
+            (false, None) => None,
+        };
+        let _ = index;
+        stored.push(StoredPayment {
+            method: method.code,
+            amount_paise: amount,
+            cash_tendered_paise: part.cash_tendered_paise,
+            change_paise: change,
+        });
+    }
+    let sum: i64 = stored.iter().map(|p| p.amount_paise).sum();
+    if sum != grand_total {
+        return invalid(format!(
+            "payments add up to {sum} paise, but the grand total is {grand_total} paise"
+        ));
+    }
+    Ok(stored)
 }
 
 /// Records an aggregator sale: no restaurant GST, grand total = food value.
@@ -326,9 +439,12 @@ pub fn finalize_aggregator_sale(
             session_id,
             totals: &totals,
             registration,
-            payment_method: AGGREGATOR_PAYMENT,
-            cash_tendered_paise: None,
-            change_paise: None,
+            payments: &[StoredPayment {
+                method: AGGREGATOR_PAYMENT.into(),
+                amount_paise: totals.grand_total,
+                cash_tendered_paise: None,
+                change_paise: None,
+            }],
             profile_id,
             customer: None,
         },
@@ -371,6 +487,7 @@ fn bill_from_row(row: &rusqlite::Row<'_>) -> Result<Bill> {
         gst_registration_type: GstRegistration::parse(&registration).ok_or_else(|| {
             DbError::Invalid(format!("unknown registration type {registration:?}"))
         })?,
+        payments: Vec::new(),
         profile_id: row.get(22)?,
         customer: (customer != Customer::default()).then_some(customer),
         totals: BillTotals {
@@ -392,12 +509,43 @@ fn bill_from_row(row: &rusqlite::Row<'_>) -> Result<Bill> {
     })
 }
 
+fn load_payments(conn: &Connection, bill_id: i64) -> Result<Vec<BillPayment>> {
+    let mut stmt = conn.prepare(
+        "SELECT bp.payment_method, p.label, bp.amount_paise, bp.cash_tendered_paise, bp.change_paise
+         FROM bill_payments bp JOIN payment_methods p ON p.code = bp.payment_method
+         WHERE bp.bill_id = ?1 ORDER BY bp.sort_order",
+    )?;
+    let rows = stmt.query_map(params![bill_id], |row| {
+        Ok(BillPayment {
+            method: row.get(0)?,
+            label: row.get(1)?,
+            amount_paise: row.get(2)?,
+            cash_tendered_paise: row.get(3)?,
+            change_paise: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn with_payments(conn: &Connection, mut bill: Bill) -> Result<Bill> {
+    bill.payments = load_payments(conn, bill.id)?;
+    if bill.payments.len() > 1 {
+        bill.payment_label = bill
+            .payments
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ");
+    }
+    Ok(bill)
+}
+
 pub fn get_bill(conn: &Connection, bill_id: i64) -> Result<Bill> {
     let sql = format!("SELECT {BILL_COLUMNS} {BILL_FROM} WHERE b.id = ?1");
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![bill_id])?;
     match rows.next()? {
-        Some(row) => bill_from_row(row),
+        Some(row) => with_payments(conn, bill_from_row(row)?),
         None => invalid(format!("bill {bill_id} does not exist")),
     }
 }
@@ -425,7 +573,7 @@ pub fn list_bills(conn: &Connection, limit: i64) -> Result<Vec<BillListEntry>> {
     while let Some(row) = rows.next()? {
         let kind: String = row.get(BILL_COLUMN_COUNT)?;
         entries.push(BillListEntry {
-            bill: bill_from_row(row)?,
+            bill: with_payments(conn, bill_from_row(row)?)?,
             kind: SessionKind::parse(&kind)
                 .ok_or_else(|| DbError::Invalid(format!("unknown session kind {kind:?}")))?,
             table_name: row.get(BILL_COLUMN_COUNT + 1)?,

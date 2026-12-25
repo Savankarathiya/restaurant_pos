@@ -567,3 +567,145 @@ pub fn list_open_sessions(conn: &Connection) -> Result<Vec<SessionSummary>> {
     }
     Ok(sessions)
 }
+
+fn table_name(conn: &Connection, table_id: i64) -> Result<String> {
+    conn.query_row(
+        "SELECT name FROM dining_tables WHERE id = ?1",
+        params![table_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| DbError::Invalid(format!("table {table_id} does not exist")))
+}
+
+fn dine_in_table(conn: &Connection, session_id: i64) -> Result<i64> {
+    if require_open_session(conn, session_id)? != SessionKind::DineIn {
+        return invalid("only a dine-in order can be moved or merged");
+    }
+    conn.query_row(
+        "SELECT table_id FROM order_sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Moves an open dine-in order to a free table. Returns the kitchen note KOT
+/// when KOTs are on.
+pub fn move_session(
+    conn: &Connection,
+    session_id: i64,
+    table_id: i64,
+    now: &str,
+) -> Result<Option<i64>> {
+    require_timestamp(now)?;
+    let tx = conn.unchecked_transaction()?;
+    let from_id = dine_in_table(&tx, session_id)?;
+    if from_id == table_id {
+        return invalid("the order is already on that table");
+    }
+    match table_status(&tx, table_id)? {
+        TableStatus::Free => {}
+        TableStatus::Reserved => return invalid("that table is reserved"),
+        TableStatus::Occupied => return invalid("that table already has an open order"),
+        TableStatus::Inactive => return invalid("that table is inactive"),
+    }
+    let from = table_name(&tx, from_id)?;
+    let to = table_name(&tx, table_id)?;
+    tx.execute(
+        "UPDATE order_sessions SET table_id = ?2 WHERE id = ?1",
+        params![session_id, table_id],
+    )?;
+    tx.execute(
+        "UPDATE dining_tables SET status = 'free' WHERE id = ?1 AND status = 'occupied'",
+        params![from_id],
+    )?;
+    tx.execute(
+        "UPDATE dining_tables SET status = 'occupied' WHERE id = ?1",
+        params![table_id],
+    )?;
+    let note = super::record_kot_note(&tx, session_id, &format!("{from} moved to {to}"), now)?;
+    tx.commit()?;
+    Ok(note)
+}
+
+/// Adds `from_session`'s items to `into_session`, closes the first order as
+/// merged, and frees its table. Returns the destination session and the
+/// kitchen note KOT when KOTs are on.
+pub fn merge_sessions(
+    conn: &Connection,
+    from_session: i64,
+    into_session: i64,
+    now: &str,
+) -> Result<(i64, Option<i64>)> {
+    require_timestamp(now)?;
+    if from_session == into_session {
+        return invalid("choose a different table to merge with");
+    }
+    let tx = conn.unchecked_transaction()?;
+    let from_table = dine_in_table(&tx, from_session)?;
+    let into_table = dine_in_table(&tx, into_session)?;
+    let from_name = table_name(&tx, from_table)?;
+    let into_name = table_name(&tx, into_table)?;
+
+    let lines = list_order_lines(&tx, from_session)?;
+    for line in &lines {
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT id, quantity FROM order_lines
+                 WHERE session_id = ?1 AND menu_item_id IS ?2 AND item_name = ?3
+                   AND unit_price_paise = ?4
+                 ORDER BY id LIMIT 1",
+                params![into_session, line.menu_item_id, line.item_name, line.unit_price_paise],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((id, quantity)) => {
+                let quantity = quantity + line.quantity;
+                let total = quantity
+                    .checked_mul(line.unit_price_paise)
+                    .ok_or_else(|| DbError::Invalid("line total is too large".into()))?;
+                tx.execute(
+                    "UPDATE order_lines SET quantity = ?2, line_total_paise = ?3 WHERE id = ?1",
+                    params![id, quantity, total],
+                )?;
+                tx.execute("DELETE FROM order_lines WHERE id = ?1", params![line.id])?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE order_lines SET session_id = ?2 WHERE id = ?1",
+                    params![line.id, into_session],
+                )?;
+            }
+        }
+    }
+
+    // Carry what the kitchen already received for the first table, so the
+    // merged order does not send those items again.
+    let sent = super::kot_sent_quantities(&tx, from_session)?;
+    if !sent.is_empty() {
+        super::insert_kot(
+            &tx,
+            into_session,
+            Some(&format!("Already sent on {from_name}")),
+            &sent,
+            now,
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE order_sessions SET status = 'cancelled', closed_at = ?2, cancel_reason = ?3
+         WHERE id = ?1",
+        params![from_session, now, format!("Merged into {into_name}")],
+    )?;
+    release_table(&tx, from_session)?;
+    let note = super::record_kot_note(
+        &tx,
+        into_session,
+        &format!("{from_name} merged into {into_name}"),
+        now,
+    )?;
+    tx.commit()?;
+    Ok((into_session, note))
+}

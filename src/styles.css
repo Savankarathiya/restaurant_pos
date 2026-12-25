@@ -343,6 +343,31 @@ td.actions {
   font-size: 0.9rem;
 }
 
+.table-actions-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-left: auto;
+}
+
+.split-pay {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.5rem 0;
+}
+
+.split-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.split-row input {
+  width: 7rem;
+}
+
 .table-actions {
   display: flex;
   flex-wrap: wrap;

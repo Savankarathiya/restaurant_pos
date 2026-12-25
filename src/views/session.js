@@ -16,6 +16,8 @@ export async function renderSession(app, sessionId) {
     adjustmentsText: "",
     payment: null,
     tenderedText: "",
+    split: false,
+    extraPayments: [],
     customerOpen: false,
     customer: { name: "", phone: "", gstin: "", address: "" },
     cancelling: false,
@@ -25,6 +27,7 @@ export async function renderSession(app, sessionId) {
   const ops = app.settings?.operations ?? {
     kot_enabled: true,
     cancel_reason_required: true,
+    split_payment_enabled: true,
   };
 
   await attempt(async () => {
@@ -54,9 +57,77 @@ export async function renderSession(app, sessionId) {
       el("button", { class: "ghost", onclick: () => app.show(app.current) }, "← Back"),
       el("h2", {}, title),
       el("span", { class: "muted" }, `Opened ${formatTime(state.session.opened_at)}`),
+      state.session.kind === "dine_in" ? tableActions() : null,
     ),
     el("div", { class: "session-grid" }, menuColumn, orderColumn),
   );
+
+  function tableActions() {
+    const box = el("div", { class: "table-actions-inline" });
+    const pick = (label, choices, onPick) => {
+      if (!choices.length) return toast(`No table available to ${label.toLowerCase()}`, "error");
+      const select = el(
+        "select",
+        {},
+        el("option", { value: "" }, label),
+        choices.map((t) => el("option", { value: String(t.id) }, t.name)),
+      );
+      select.addEventListener("change", () => {
+        if (select.value) onPick(Number(select.value));
+      });
+      box.append(select);
+      select.focus();
+    };
+    box.append(
+      el(
+        "button",
+        {
+          type: "button",
+          onclick: async () => {
+            const tables = await attempt(() => api.listTables());
+            if (!tables) return;
+            pick(
+              "Move to…",
+              tables.filter((t) => t.status === "free"),
+              async (tableId) => {
+                const note = await attempt(() => api.moveSession(sessionId, tableId));
+                if (note === undefined) return;
+                if (note) await printKot(note);
+                toast("Order moved");
+                renderSession(app, sessionId);
+              },
+            );
+          },
+        },
+        "Move to table…",
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          onclick: async () => {
+            const tables = await attempt(() => api.listTables());
+            if (!tables) return;
+            pick(
+              "Merge with…",
+              tables.filter((t) => t.open_session_id && t.id !== state.session.table_id),
+              async (tableId) => {
+                const target = tables.find((t) => t.id === tableId);
+                const result = await attempt(() => api.mergeSessions(sessionId, target.open_session_id));
+                if (!result) return;
+                const [into, note] = result;
+                if (note) await printKot(note);
+                toast(`Merged into ${target.name}`);
+                app.openSession(into);
+              },
+            );
+          },
+        },
+        "Merge with…",
+      ),
+    );
+    return box;
+  }
 
   async function reload() {
     const session = await attempt(() => api.getSession(sessionId));
@@ -399,18 +470,50 @@ export async function renderSession(app, sessionId) {
       },
     });
 
-    const method = state.methods.find((m) => m.code === state.payment) ?? null;
-    const asksTendered = Boolean(method?.asks_cash_tendered);
-    const tendered = asksTendered ? parseRupees(state.tenderedText) : null;
-    const change = totals && tendered !== null ? tendered - totals.grand_total : null;
+    const splitOn = Boolean(ops.split_payment_enabled);
+    const paymentRows = splitOn && state.split ? state.extraPayments : null;
+    let payments = null;
     let paymentError = null;
-    if (!method) paymentError = "Turn on a payment method in Settings";
-    else if (totals && asksTendered) {
-      if (tendered === null) paymentError = "Enter the amount received";
-      else if (change < 0) paymentError = `Amount received is short by ${formatPaise(-change)}`;
+    if (!state.methods.length) paymentError = "Turn on a payment method in Settings";
+    else if (paymentRows) {
+      payments = [];
+      let sum = 0;
+      for (const row of paymentRows) {
+        const method = state.methods.find((m) => m.code === row.method);
+        const amount = parseRupees(row.amountText);
+        if (!method) paymentError = "Choose a payment method";
+        else if (amount === null || amount <= 0) paymentError = `Enter the amount for ${method.label}`;
+        else {
+          sum += amount;
+          const tendered = method.asks_cash_tendered ? parseRupees(row.tenderedText) : null;
+          if (method.asks_cash_tendered && tendered === null) paymentError = `Enter the amount received for ${method.label}`;
+          else if (method.asks_cash_tendered && tendered < amount)
+            paymentError = `${method.label} received is short by ${formatPaise(amount - tendered)}`;
+          else
+            payments.push({
+              method: method.code,
+              amount_paise: amount,
+              cash_tendered_paise: method.asks_cash_tendered ? tendered : null,
+            });
+        }
+      }
+      if (!paymentError && totals && sum !== totals.grand_total)
+        paymentError = `Payments must add up to ${formatPaise(totals.grand_total)}`;
+    } else {
+      const method = state.methods.find((m) => m.code === state.payment) ?? null;
+      const tendered = method?.asks_cash_tendered ? parseRupees(state.tenderedText) : null;
+      const change = totals && tendered !== null ? tendered - totals.grand_total : null;
+      if (!method) paymentError = "Turn on a payment method in Settings";
+      else if (totals && method.asks_cash_tendered) {
+        if (tendered === null) paymentError = "Enter the amount received";
+        else if (change < 0) paymentError = `Amount received is short by ${formatPaise(-change)}`;
+      }
+      if (!paymentError && method && totals)
+        payments = [{ method: method.code, amount_paise: totals.grand_total, cash_tendered_paise: tendered }];
     }
 
-    const canFinalize = totals && !inputError && !paymentError && !state.busy;
+    state.readyPayments = paymentError ? null : payments;
+    const canFinalize = totals && !inputError && !paymentError && !state.busy && payments;
 
     fill(
       box,
@@ -456,7 +559,7 @@ export async function renderSession(app, sessionId) {
       inputError ? el("p", { class: "error" }, inputError) : null,
       previewError ? previewErrorBlock(previewError) : null,
       totals ? totalsTable(totals) : null,
-      totals
+      totals && !paymentRows
         ? el(
             "div",
             { class: "form-row payment" },
@@ -480,7 +583,7 @@ export async function renderSession(app, sessionId) {
             ),
           )
         : null,
-      totals && asksTendered
+      totals && !paymentRows && state.methods.find((m) => m.code === state.payment)?.asks_cash_tendered
         ? el(
             "div",
             { class: "form-row" },
@@ -494,12 +597,37 @@ export async function renderSession(app, sessionId) {
                 renderOrder();
               },
             }),
-            change !== null && change >= 0
-              ? el("span", { class: "change" }, `Change ${formatPaise(change)}`)
-              : null,
+            (() => {
+              const tendered = parseRupees(state.tenderedText);
+              const change = tendered !== null ? tendered - totals.grand_total : null;
+              return change !== null && change >= 0
+                ? el("span", { class: "change" }, `Change ${formatPaise(change)}`)
+                : null;
+            })(),
           )
         : null,
-      paymentError && (state.tenderedText || !method) ? el("p", { class: "error" }, paymentError) : null,
+      totals && paymentRows ? splitPaymentBox(totals) : null,
+      totals && splitOn && !paymentRows
+        ? el(
+            "button",
+            {
+              class: "link",
+              type: "button",
+              onclick: () => {
+                state.split = true;
+                state.extraPayments = [
+                  { method: state.payment, amountText: "", tenderedText: state.tenderedText },
+                  { method: state.methods.find((m) => m.code !== state.payment)?.code ?? state.payment, amountText: "", tenderedText: "" },
+                ];
+                renderOrder();
+              },
+            },
+            "Split payment",
+          )
+        : null,
+      paymentError && (state.tenderedText || paymentRows || !state.methods.length)
+        ? el("p", { class: "error" }, paymentError)
+        : null,
       totals ? customerBox() : null,
       el(
         "div",
@@ -509,7 +637,7 @@ export async function renderSession(app, sessionId) {
           {
             class: "primary wide",
             disabled: !canFinalize,
-            onclick: () => finalize(discount, adjustments, tendered, true),
+            onclick: () => finalize(discount, adjustments, true),
           },
           totals ? `Finalize & print · ${formatPaise(totals.grand_total)}` : "Finalize & print",
         ),
@@ -517,7 +645,7 @@ export async function renderSession(app, sessionId) {
           "button",
           {
             disabled: !canFinalize,
-            onclick: () => finalize(discount, adjustments, tendered, false),
+            onclick: () => finalize(discount, adjustments, false),
           },
           "Finalize only",
         ),
@@ -537,10 +665,99 @@ export async function renderSession(app, sessionId) {
     return block;
   }
 
-  async function finalize(discount, adjustments, tendered, print) {
+  function splitPaymentBox(totals) {
+    return el(
+      "div",
+      { class: "split-pay" },
+      state.extraPayments.map((row, index) => {
+        const method = state.methods.find((m) => m.code === row.method);
+        return el(
+          "div",
+          { class: "split-row" },
+          el(
+            "select",
+            {
+              onchange: (e) => {
+                row.method = e.target.value;
+                renderOrder();
+              },
+            },
+            state.methods.map((m) => el("option", { value: m.code, selected: m.code === row.method }, m.label)),
+          ),
+          el("input", {
+            type: "text",
+            inputmode: "decimal",
+            placeholder: "Amount ₹",
+            value: row.amountText,
+            onchange: (e) => {
+              row.amountText = e.target.value;
+              renderOrder();
+            },
+          }),
+          method?.asks_cash_tendered
+            ? el("input", {
+                type: "text",
+                inputmode: "decimal",
+                placeholder: "Received ₹",
+                value: row.tenderedText,
+                onchange: (e) => {
+                  row.tenderedText = e.target.value;
+                  renderOrder();
+                },
+              })
+            : null,
+          el(
+            "button",
+            {
+              class: "small",
+              type: "button",
+              disabled: state.extraPayments.length < 3,
+              onclick: () => {
+                state.extraPayments.splice(index, 1);
+                if (state.extraPayments.length < 2) state.split = false;
+                renderOrder();
+              },
+            },
+            "Remove",
+          ),
+        );
+      }),
+      el(
+        "button",
+        {
+          class: "small",
+          type: "button",
+          disabled: state.extraPayments.length >= state.methods.length,
+          onclick: () => {
+            const used = new Set(state.extraPayments.map((r) => r.method));
+            const next = state.methods.find((m) => !used.has(m.code));
+            if (!next) return;
+            state.extraPayments.push({ method: next.code, amountText: "", tenderedText: "" });
+            renderOrder();
+          },
+        },
+        "Add method",
+      ),
+      el(
+        "button",
+        {
+          class: "link",
+          type: "button",
+          onclick: () => {
+            state.split = false;
+            renderOrder();
+          },
+        },
+        "Use one method",
+      ),
+      el("small", { class: "muted" }, `Total ${formatPaise(totals.grand_total)}`),
+    );
+  }
+
+  async function finalize(discount, adjustments, print) {
     state.busy = true;
     const bill = await attempt(() =>
-      api.finalizeBill(sessionId, discount, adjustments, state.payment, tendered, customerValue()),
+      api.finalizeBill(sessionId, discount, adjustments, state.readyPayments, customerValue()),
     );
     state.busy = false;
     if (!bill) return reload();

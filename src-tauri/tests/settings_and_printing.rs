@@ -616,12 +616,15 @@ fn migrating_v2_to_v3_keeps_existing_bills_unchanged() {
     let before = rows(&conn);
 
     db::migrate(&mut conn, LATER).unwrap();
-    assert_eq!(db::schema_version(&conn).unwrap(), 3);
+    assert_eq!(db::schema_version(&conn).unwrap(), db::SCHEMA_VERSION);
     assert_eq!(rows(&conn), before);
     let bill = db::get_bill(&conn, 1).unwrap();
     assert_eq!(bill.gst_registration_type, GstRegistration::Regular);
     assert_eq!(bill.cash_tendered_paise, Some(50_000));
     assert_eq!(bill.change_paise, Some(29_000));
+    assert_eq!(bill.payments.len(), 1);
+    assert_eq!(bill.payments[0].method, "cash");
+    assert_eq!(bill.payments[0].amount_paise, 21_000);
     assert!(conn
         .execute("UPDATE bills SET round_off_paise = 1 WHERE id = 1", [])
         .is_err());

@@ -128,9 +128,17 @@ function invoiceCopy(doc) {
     el(
       "table",
       { class: "meta" },
-      row("Paid by", bill.payment_label),
-      bill.cash_tendered_paise !== null ? row("Received", formatPaise(bill.cash_tendered_paise)) : null,
-      bill.change_paise !== null ? row("Change", formatPaise(bill.change_paise)) : null,
+      ...(bill.payments?.length > 1
+        ? bill.payments.flatMap((p) => [
+            row(p.label, formatPaise(p.amount_paise)),
+            p.cash_tendered_paise !== null ? row(`${p.label} received`, formatPaise(p.cash_tendered_paise)) : null,
+            p.change_paise ? row("Change", formatPaise(p.change_paise)) : null,
+          ])
+        : [
+            row("Paid by", bill.payment_label),
+            bill.cash_tendered_paise !== null ? row("Received", formatPaise(bill.cash_tendered_paise)) : null,
+            bill.change_paise !== null ? row("Change", formatPaise(bill.change_paise)) : null,
+          ]),
     ),
     doc.footer_text ? el("p", { class: "center small pre footer" }, doc.footer_text) : null,
   );
@@ -159,8 +167,10 @@ function kotCopy(doc, reprint) {
       row("Order", sessionLabel(kot.kind, kot.table_name, kot.session_id)),
       row("Time", formatTime(kot.printed_at)),
     ),
+    kot.note ? el("p", { class: "center strong" }, kot.note) : null,
     el("hr"),
-    el(
+    kot.lines.length
+      ? el(
       "table",
       { class: "items kot-lines" },
       kot.lines.map((line) =>
@@ -171,7 +181,8 @@ function kotCopy(doc, reprint) {
           el("td", {}, line.quantity_delta < 0 ? `${line.item_name} (CANCEL)` : line.item_name),
         ),
       ),
-    ),
+    )
+      : null,
   );
 }
 

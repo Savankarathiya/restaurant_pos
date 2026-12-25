@@ -108,16 +108,26 @@ export async function renderBillDetail(app, billId) {
         el("dt", {}, "Mode"),
         el("dd", {}, MODE_LABELS[bill.totals.tax_mode]),
         el("dt", {}, "Payment"),
-        el("dd", {}, bill.payment_label),
+        el(
+          "dd",
+          {},
+          bill.payments?.length > 1
+            ? bill.payments
+                .map((p) => `${p.label} ${formatPaise(p.amount_paise)}`)
+                .join(", ")
+            : bill.payment_label,
+        ),
         fact("Customer", customer?.name),
         fact("Customer phone", customer?.phone),
         fact("Customer GSTIN", customer?.gstin),
         fact("Customer address", customer?.address),
         printable ? fact("Printed", print_count === 0 ? "Not yet" : `${print_count} time${print_count > 1 ? "s" : ""}`) : [],
-        bill.cash_tendered_paise !== null ? el("dt", {}, "Cash received") : null,
-        bill.cash_tendered_paise !== null ? el("dd", {}, formatPaise(bill.cash_tendered_paise)) : null,
-        bill.change_paise !== null ? el("dt", {}, "Change") : null,
-        bill.change_paise !== null ? el("dd", {}, formatPaise(bill.change_paise)) : null,
+        ...(bill.payments ?? []).flatMap((p) => [
+          p.cash_tendered_paise !== null ? el("dt", {}, `${p.label} received`) : null,
+          p.cash_tendered_paise !== null ? el("dd", {}, formatPaise(p.cash_tendered_paise)) : null,
+          p.change_paise !== null ? el("dt", {}, "Change") : null,
+          p.change_paise !== null ? el("dd", {}, formatPaise(p.change_paise)) : null,
+        ]),
       ),
       lines.length
         ? el(

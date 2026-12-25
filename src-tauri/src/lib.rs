@@ -367,24 +367,45 @@ fn finalize_bill(
     session_id: i64,
     discount: Discount,
     adjustments_paise: i64,
-    payment_method: String,
-    cash_tendered_paise: Option<i64>,
+    payments: Vec<db::PaymentPart>,
     customer: Option<db::Customer>,
 ) -> CmdResult<db::Bill> {
-    let payment = db::Payment {
-        method: payment_method,
-        cash_tendered_paise,
-    };
     with_db(&state, |conn| {
-        db::finalize_bill_with_customer(
+        db::finalize_bill_with_payments(
             conn,
             session_id,
             discount,
             adjustments_paise,
-            payment,
+            &payments,
             &customer.unwrap_or_default(),
             &time::now_kolkata(),
         )
+    })
+}
+
+#[tauri::command]
+fn move_session(
+    state: State<'_, AppState>,
+    session_id: i64,
+    table_id: i64,
+) -> CmdResult<Option<db::KotDocument>> {
+    with_db(&state, |conn| {
+        let kot = db::move_session(conn, session_id, table_id, &time::now_kolkata())?;
+        kot.map(|id| db::kot_document(conn, id)).transpose()
+    })
+}
+
+#[tauri::command]
+fn merge_sessions(
+    state: State<'_, AppState>,
+    from_session_id: i64,
+    into_session_id: i64,
+) -> CmdResult<(i64, Option<db::KotDocument>)> {
+    with_db(&state, |conn| {
+        let (session_id, kot) =
+            db::merge_sessions(conn, from_session_id, into_session_id, &time::now_kolkata())?;
+        let note = kot.map(|id| db::kot_document(conn, id)).transpose()?;
+        Ok((session_id, note))
     })
 }
 
@@ -619,6 +640,8 @@ pub fn run() {
             remove_line,
             preview_bill,
             finalize_bill,
+            move_session,
+            merge_sessions,
             cancel_session,
             list_bills,
             get_bill_detail,

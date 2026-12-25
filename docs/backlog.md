@@ -28,11 +28,11 @@ should be configurable per restaurant when it is built.
 
 ## Floor service
 
-- **Move or merge tables.** Move an open order from one table to another
-  (e.g. guests shift from T3 to T5), or combine two tables' orders into one
-  bill. Today each table has at most one open order and orders can't move.
-- **Split payment.** Pay one bill with more than one method, e.g. part cash
-  and part UPI. Today a bill has exactly one payment method.
+- **Split a bill.** Divide one table's order into separate bills, for example
+  by guest or by item. Today one order becomes one bill.
+- **Move single items.** Move some items from one table's order to another.
+  Today a whole order can move or two tables can merge, but items can't move
+  on their own.
 
 ## Billing and tax
 

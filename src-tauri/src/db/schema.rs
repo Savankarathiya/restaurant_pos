@@ -395,6 +395,57 @@ END;
 "
 );
 
+/// Floor service: moving and merging table orders, split payments, and KOT
+/// notes. Existing bills each get one payment row for their full total, so
+/// every bill is read the same way.
+pub const MIGRATION_V4: &str = "
+ALTER TABLE shop_settings ADD COLUMN split_payment_enabled INTEGER NOT NULL DEFAULT 1
+    CHECK (split_payment_enabled IN (0, 1));
+
+ALTER TABLE kots ADD COLUMN note TEXT;
+
+CREATE TABLE bill_payments (
+    id                  INTEGER PRIMARY KEY,
+    bill_id             INTEGER NOT NULL REFERENCES bills (id),
+    payment_method      TEXT NOT NULL REFERENCES payment_methods (code),
+    amount_paise        INTEGER NOT NULL CHECK (amount_paise > 0),
+    cash_tendered_paise INTEGER CHECK (cash_tendered_paise IS NULL OR cash_tendered_paise >= 0),
+    change_paise        INTEGER CHECK (change_paise IS NULL OR change_paise >= 0),
+    sort_order          INTEGER NOT NULL CHECK (sort_order > 0),
+    UNIQUE (bill_id, payment_method),
+    UNIQUE (bill_id, sort_order)
+);
+CREATE INDEX idx_bill_payments_bill ON bill_payments (bill_id);
+
+INSERT INTO bill_payments (bill_id, payment_method, amount_paise, cash_tendered_paise, change_paise, sort_order)
+SELECT id, payment_method, grand_total_paise, cash_tendered_paise, change_paise, 1 FROM bills;
+
+CREATE TRIGGER bill_payments_no_update BEFORE UPDATE ON bill_payments
+BEGIN
+    SELECT RAISE(ABORT, 'finalized bills are immutable');
+END;
+CREATE TRIGGER bill_payments_no_delete BEFORE DELETE ON bill_payments
+BEGIN
+    SELECT RAISE(ABORT, 'finalized bills are immutable');
+END;
+CREATE TRIGGER bill_payments_cash_consistency BEFORE INSERT ON bill_payments
+WHEN ((SELECT asks_cash_tendered FROM payment_methods WHERE code = NEW.payment_method) = 1 AND (
+        NEW.cash_tendered_paise IS NULL
+        OR NEW.cash_tendered_paise < NEW.amount_paise
+        OR NEW.change_paise IS NOT NEW.cash_tendered_paise - NEW.amount_paise))
+  OR ((SELECT asks_cash_tendered FROM payment_methods WHERE code = NEW.payment_method) = 0 AND (
+        NEW.cash_tendered_paise IS NOT NULL OR NEW.change_paise IS NOT NULL))
+BEGIN
+    SELECT RAISE(ABORT, 'cash tendered and change do not match the payment');
+END;
+
+DROP TRIGGER bills_cash_consistency;
+";
+
 /// `(version, sql)` in order. Index `n` holds the migration to version `n + 1`.
-pub const MIGRATIONS: &[(i64, &str)] =
-    &[(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
+pub const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];

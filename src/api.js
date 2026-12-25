@@ -51,15 +51,11 @@ export const api = {
 
   previewBill: (sessionId, discount, adjustmentsPaise) =>
     invoke("preview_bill", { sessionId, discount, adjustmentsPaise }),
-  finalizeBill: (sessionId, discount, adjustmentsPaise, paymentMethod, cashTenderedPaise, customer) =>
-    invoke("finalize_bill", {
-      sessionId,
-      discount,
-      adjustmentsPaise,
-      paymentMethod,
-      cashTenderedPaise,
-      customer,
-    }),
+  finalizeBill: (sessionId, discount, adjustmentsPaise, payments, customer) =>
+    invoke("finalize_bill", { sessionId, discount, adjustmentsPaise, payments, customer }),
+  moveSession: (sessionId, tableId) => invoke("move_session", { sessionId, tableId }),
+  mergeSessions: (fromSessionId, intoSessionId) =>
+    invoke("merge_sessions", { fromSessionId, intoSessionId }),
   listBills: (limit) => invoke("list_bills", { limit }),
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
   printBill: (billId) => invoke("print_bill", { billId }),

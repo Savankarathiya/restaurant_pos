@@ -313,6 +313,7 @@ function operationsSection(ops, reload) {
   const takeaway = checkbox(ops.takeaway_enabled);
   const reason = checkbox(ops.cancel_reason_required);
   const kot = checkbox(ops.kot_enabled);
+  const split = checkbox(ops.split_payment_enabled);
   return section(
     "Order options",
     form(
@@ -325,6 +326,7 @@ function operationsSection(ops, reload) {
             takeaway_enabled: takeaway.checked,
             cancel_reason_required: reason.checked,
             kot_enabled: kot.checked,
+            split_payment_enabled: split.checked,
           }),
         );
         if (done !== undefined) await reload("Order options saved");
@@ -333,6 +335,7 @@ function operationsSection(ops, reload) {
       toggle(takeaway, "Takeaway"),
       toggle(reason, "Require a reason to cancel an order with items"),
       toggle(kot, "Kitchen order tickets (KOT)"),
+      toggle(split, "Allow paying one bill with more than one method"),
       saveButton("Save order options"),
     ),
   );

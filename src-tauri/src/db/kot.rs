@@ -21,6 +21,8 @@ pub struct Kot {
     pub printed_at: String,
     pub kind: SessionKind,
     pub table_name: Option<String>,
+    /// A short message for the kitchen, e.g. "T3 moved to T5".
+    pub note: Option<String>,
     pub lines: Vec<KotLine>,
 }
 
@@ -72,31 +74,75 @@ pub fn create_kot(conn: &Connection, session_id: i64, now: &str) -> Result<Kot> 
     if lines.is_empty() {
         return invalid("nothing new to send to the kitchen");
     }
-    let kot_number: i64 = tx.query_row(
+    let kot_id = insert_kot(&tx, session_id, None, &lines, now)?;
+    tx.commit()?;
+    get_kot(conn, kot_id)
+}
+
+/// Records a KOT on an open session. `note` is printed for the kitchen.
+pub(crate) fn insert_kot(
+    conn: &Connection,
+    session_id: i64,
+    note: Option<&str>,
+    lines: &[KotLine],
+    now: &str,
+) -> Result<i64> {
+    let kot_number: i64 = conn.query_row(
         "SELECT COALESCE(MAX(kot_number), 0) + 1 FROM kots WHERE session_id = ?1",
         params![session_id],
         |row| row.get(0),
     )?;
-    tx.execute(
-        "INSERT INTO kots (session_id, kot_number, printed_at) VALUES (?1, ?2, ?3)",
-        params![session_id, kot_number, now],
+    conn.execute(
+        "INSERT INTO kots (session_id, kot_number, printed_at, note) VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, kot_number, now, note],
     )?;
-    let kot_id = tx.last_insert_rowid();
-    for line in &lines {
-        tx.execute(
+    let kot_id = conn.last_insert_rowid();
+    for line in lines {
+        conn.execute(
             "INSERT INTO kot_lines (kot_id, item_name, quantity_delta) VALUES (?1, ?2, ?3)",
             params![kot_id, line.item_name, line.quantity_delta],
         )?;
     }
-    tx.commit()?;
-    get_kot(conn, kot_id)
+    Ok(kot_id)
+}
+
+/// Net quantity of each item already sent to the kitchen for this session.
+pub(crate) fn kot_sent_quantities(conn: &Connection, session_id: i64) -> Result<Vec<KotLine>> {
+    let mut stmt = conn.prepare(
+        "SELECT kl.item_name, SUM(kl.quantity_delta)
+         FROM kot_lines kl JOIN kots k ON k.id = kl.kot_id
+         WHERE k.session_id = ?1
+         GROUP BY kl.item_name
+         HAVING SUM(kl.quantity_delta) <> 0
+         ORDER BY MIN(kl.id)",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok(KotLine {
+            item_name: row.get(0)?,
+            quantity_delta: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Records a kitchen note. Returns `None` when KOTs are turned off.
+pub fn record_kot_note(
+    conn: &Connection,
+    session_id: i64,
+    note: &str,
+    now: &str,
+) -> Result<Option<i64>> {
+    if !load_operation_settings(conn)?.kot_enabled {
+        return Ok(None);
+    }
+    Ok(Some(insert_kot(conn, session_id, Some(note), &[], now)?))
 }
 
 /// A stored KOT, for reprinting exactly as it was sent.
 pub fn get_kot(conn: &Connection, kot_id: i64) -> Result<Kot> {
     let row = conn
         .query_row(
-            "SELECT k.session_id, k.kot_number, k.printed_at, s.kind, t.name
+            "SELECT k.session_id, k.kot_number, k.printed_at, s.kind, t.name, k.note
              FROM kots k JOIN order_sessions s ON s.id = k.session_id
              LEFT JOIN dining_tables t ON t.id = s.table_id
              WHERE k.id = ?1",
@@ -108,11 +154,12 @@ pub fn get_kot(conn: &Connection, kot_id: i64) -> Result<Kot> {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((session_id, kot_number, printed_at, kind, table_name)) = row else {
+    let Some((session_id, kot_number, printed_at, kind, table_name, note)) = row else {
         return invalid(format!("KOT {kot_id} does not exist"));
     };
     let mut stmt = conn
@@ -133,6 +180,7 @@ pub fn get_kot(conn: &Connection, kot_id: i64) -> Result<Kot> {
         kind: SessionKind::parse(&kind)
             .ok_or_else(|| DbError::Invalid(format!("unknown session kind {kind:?}")))?,
         table_name,
+        note,
         lines,
     })
 }
