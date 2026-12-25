@@ -63,4 +63,24 @@ export const api = {
   listBills: (limit) => invoke("list_bills", { limit }),
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
   printBill: (billId) => invoke("print_bill", { billId }),
+
+  backupStatus: () => invoke("backup_status"),
+  backupSetUp: (password) => invoke("backup_set_up", { password }),
+  backupUnlock: (secret) => invoke("backup_unlock", { secret }),
+  backupChangePassword: (current, newPassword) =>
+    invoke("backup_change_password", { current, newPassword }),
+  backupNewRecoveryKey: (current) => invoke("backup_new_recovery_key", { current }),
+  backupAddDestination: (path, label, kind) =>
+    invoke("backup_add_destination", { path, label, kind }),
+  backupUpdateDestination: (id, label, kind, enabled) =>
+    invoke("backup_update_destination", { id, label, kind, enabled }),
+  backupRemoveDestination: (id) => invoke("backup_remove_destination", { id }),
+  backupTestDestination: (id) => invoke("backup_test_destination", { id }),
+  backupSaveOptions: (options) => invoke("backup_save_options", { options }),
+  backupNow: () => invoke("backup_now"),
+  isFreshInstall: () => invoke("is_fresh_install"),
+  restorePrepare: (path, secret) => invoke("restore_prepare", { path, secret }),
+  restoreCancel: () => invoke("restore_cancel"),
+  restoreExecute: (token, confirmText, acceptLostBills) =>
+    invoke("restore_execute", { token, confirmText, acceptLostBills }),
 };

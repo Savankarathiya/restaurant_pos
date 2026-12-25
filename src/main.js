@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { formatPercent } from "./money.js";
-import { el } from "./ui.js";
+import { el, formatTime } from "./ui.js";
+import { renderWelcome } from "./views/backup.js";
 import { renderBillDetail, renderBills } from "./views/bills.js";
 import { renderFloor } from "./views/floor.js";
 import { renderMenu } from "./views/menu.js";
@@ -14,6 +15,8 @@ function renderStub(app, label) {
     el("p", { class: "muted" }, "Not built yet."),
   );
 }
+
+const HEADER_REFRESH_MS = 60_000;
 
 const TABS = [
   { id: "floor", label: "Floor", render: renderFloor },
@@ -88,10 +91,28 @@ const app = {
       el("span", {}, `schema v${status.schema_version}`),
       el("span", {}, `SQLite ${status.sqlite_version}`),
       gst,
+      await backupBadge(),
     );
     drawTabs();
   },
 };
+
+async function backupBadge() {
+  let status;
+  try {
+    status = await api.backupStatus();
+  } catch (err) {
+    return el("span", { class: "bad", title: String(err) }, "Backup unavailable");
+  }
+  if (!status.warning) {
+    return el("span", { title: `Last backup ${formatTime(status.last_orders_ok)}` }, "Backup ✓");
+  }
+  const openBackup = () => {
+    app.scrollToBackup = true;
+    app.show("settings");
+  };
+  return el("button", { class: "badge-warn", onclick: openBackup }, status.warning);
+}
 
 function drawTabs() {
   document.getElementById("tabs").replaceChildren(
@@ -110,4 +131,16 @@ function drawTabs() {
   );
 }
 
-app.refreshHeader().then(() => app.show("floor"));
+async function start() {
+  await app.refreshHeader();
+  const fresh = await api.isFreshInstall().catch(() => false);
+  if (fresh) {
+    drawTabs();
+    renderWelcome(app);
+  } else {
+    app.show("floor");
+  }
+  setInterval(() => app.refreshHeader(), HEADER_REFRESH_MS);
+}
+
+start();

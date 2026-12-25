@@ -1,49 +1,139 @@
+pub mod backup;
 pub mod db;
 pub mod gst;
 pub mod gstin;
 pub mod time;
 
+use backup::{BackupKind, BackupService, SystemSecretStore};
 use gst::{BillTotals, Discount};
 use rusqlite::Connection;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State, WindowEvent};
 
 const DB_FILE_NAME: &str = "restaurant_pos.sqlite3";
+const BACKUP_CHECK_EVERY: Duration = Duration::from_secs(30);
+const FIRST_BACKUP_CHECK_AFTER: Duration = Duration::from_secs(5);
 
 struct AppState {
     db: Mutex<Option<Connection>>,
     path: Option<PathBuf>,
     open_error: Option<String>,
+    backup: Mutex<Option<BackupService>>,
+    backup_error: Option<String>,
 }
 
 type CmdResult<T> = Result<T, String>;
 
-fn with_db<T>(state: &AppState, f: impl FnOnce(&Connection) -> db::Result<T>) -> CmdResult<T> {
-    let guard = state
+fn lock_db(state: &AppState) -> CmdResult<std::sync::MutexGuard<'_, Option<Connection>>> {
+    state
         .db
         .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    let conn = guard.as_ref().ok_or_else(|| {
-        state
-            .open_error
-            .clone()
-            .unwrap_or_else(|| "database is not open".into())
-    })?;
+        .map_err(|_| "database lock poisoned".to_string())
+}
+
+fn db_unavailable(state: &AppState) -> String {
+    state
+        .open_error
+        .clone()
+        .unwrap_or_else(|| "database is not open".into())
+}
+
+fn with_db<T>(state: &AppState, f: impl FnOnce(&Connection) -> db::Result<T>) -> CmdResult<T> {
+    let guard = lock_db(state)?;
+    let conn = guard.as_ref().ok_or_else(|| db_unavailable(state))?;
     f(conn).map_err(|err| err.to_string())
 }
 
-fn open_database(app: &tauri::App) -> Result<(Connection, PathBuf), String> {
+/// For changes to settings, profile, menu, tables or payment methods: the
+/// settings backup follows shortly after.
+fn with_master<T>(state: &AppState, f: impl FnOnce(&Connection) -> db::Result<T>) -> CmdResult<T> {
+    let value = with_db(state, f)?;
+    if let Ok(mut guard) = state.backup.lock() {
+        if let Some(service) = guard.as_mut() {
+            service.mark_settings_changed(&time::now_kolkata());
+        }
+    }
+    Ok(value)
+}
+
+/// Locks the database before the backup service; every caller uses this order.
+fn with_backup<T>(
+    state: &AppState,
+    f: impl FnOnce(&mut Connection, &mut BackupService) -> backup::Result<T>,
+) -> CmdResult<T> {
+    let mut db_guard = lock_db(state)?;
+    let conn = db_guard.as_mut().ok_or_else(|| db_unavailable(state))?;
+    let mut guard = state
+        .backup
+        .lock()
+        .map_err(|_| "backup lock poisoned".to_string())?;
+    let service = guard.as_mut().ok_or_else(|| {
+        state
+            .backup_error
+            .clone()
+            .unwrap_or_else(|| "backups are not available".into())
+    })?;
+    f(conn, service).map_err(|err| err.to_string())
+}
+
+fn open_database(dir: &Path) -> Result<(Connection, PathBuf), String> {
+    let path = dir.join(DB_FILE_NAME);
+    let mut conn = db::open(&path).map_err(|err| err.to_string())?;
+    db::migrate(&mut conn, &time::now_kolkata()).map_err(|err| err.to_string())?;
+    Ok((conn, path))
+}
+
+fn data_dir(app: &tauri::App) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|err| format!("cannot locate app data directory: {err}"))?;
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    let path = dir.join(DB_FILE_NAME);
-    let mut conn = db::open(&path).map_err(|err| err.to_string())?;
-    db::migrate(&mut conn, &time::now_kolkata()).map_err(|err| err.to_string())?;
-    Ok((conn, path))
+    Ok(dir)
+}
+
+/// Runs whatever automatic backups are due. Errors are kept in the backup
+/// history, which the header badge reports.
+fn run_due_backups(state: &AppState) {
+    let _ = with_backup(state, |conn, service| {
+        let now = time::now_kolkata();
+        for kind in service.due(&now) {
+            let trigger = match kind {
+                BackupKind::Orders => "daily",
+                BackupKind::Settings => "settings changed",
+            };
+            let _ = service.run(conn, kind, trigger, &now);
+        }
+        Ok(())
+    });
+}
+
+fn backup_on_close(state: &AppState) {
+    let _ = with_backup(state, |conn, service| {
+        let status = service.status(&time::now_kolkata());
+        if !status.unlocked || !status.options.automatic || !status.options.on_close {
+            return Ok(());
+        }
+        let now = time::now_kolkata();
+        if status.settings_pending {
+            let _ = service.run(conn, BackupKind::Settings, "closing", &now);
+        }
+        let _ = service.run(conn, BackupKind::Orders, "closing", &now);
+        Ok(())
+    });
+}
+
+fn start_backup_timer(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(FIRST_BACKUP_CHECK_AFTER);
+        loop {
+            run_due_backups(&app.state::<AppState>());
+            std::thread::sleep(BACKUP_CHECK_EVERY);
+        }
+    });
 }
 
 #[tauri::command]
@@ -67,14 +157,14 @@ fn get_settings(state: State<'_, AppState>) -> CmdResult<db::AllSettings> {
 
 #[tauri::command]
 fn save_gst_settings(state: State<'_, AppState>, settings: db::GstSettings) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::save_gst_settings(conn, &settings, &time::now_kolkata())
     })
 }
 
 #[tauri::command]
 fn save_bill_numbering(state: State<'_, AppState>, numbering: db::BillNumbering) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::save_bill_numbering(conn, &numbering, &time::now_kolkata())
     })
 }
@@ -90,14 +180,14 @@ fn save_operation_settings(
     state: State<'_, AppState>,
     settings: db::OperationSettings,
 ) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::save_operation_settings(conn, &settings, &time::now_kolkata())
     })
 }
 
 #[tauri::command]
 fn save_print_settings(state: State<'_, AppState>, settings: db::PrintSettings) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::save_print_settings(conn, &settings, &time::now_kolkata())
     })
 }
@@ -109,7 +199,7 @@ fn get_profile(state: State<'_, AppState>) -> CmdResult<Option<db::ShopProfile>>
 
 #[tauri::command]
 fn save_profile(state: State<'_, AppState>, profile: db::ProfileInput) -> CmdResult<db::ShopProfile> {
-    with_db(&state, |conn| db::save_profile(conn, &profile, &time::now_kolkata()))
+    with_master(&state, |conn| db::save_profile(conn, &profile, &time::now_kolkata()))
 }
 
 #[tauri::command]
@@ -131,7 +221,7 @@ fn add_payment_method(
     label: String,
     asks_cash_tendered: bool,
 ) -> CmdResult<String> {
-    with_db(&state, |conn| db::add_payment_method(conn, &label, asks_cash_tendered))
+    with_master(&state, |conn| db::add_payment_method(conn, &label, asks_cash_tendered))
 }
 
 #[tauri::command]
@@ -142,7 +232,7 @@ fn update_payment_method(
     asks_cash_tendered: bool,
     enabled: bool,
 ) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::update_payment_method(conn, &code, &label, asks_cash_tendered, enabled)
     })
 }
@@ -154,12 +244,12 @@ fn list_menu_categories(state: State<'_, AppState>) -> CmdResult<Vec<db::MenuCat
 
 #[tauri::command]
 fn add_menu_category(state: State<'_, AppState>, name: String) -> CmdResult<i64> {
-    with_db(&state, |conn| db::add_menu_category(conn, &name))
+    with_master(&state, |conn| db::add_menu_category(conn, &name))
 }
 
 #[tauri::command]
 fn rename_menu_category(state: State<'_, AppState>, category_id: i64, name: String) -> CmdResult<()> {
-    with_db(&state, |conn| db::rename_menu_category(conn, category_id, &name))
+    with_master(&state, |conn| db::rename_menu_category(conn, category_id, &name))
 }
 
 #[tauri::command]
@@ -174,7 +264,7 @@ fn add_menu_item(
     name: String,
     price_paise: i64,
 ) -> CmdResult<i64> {
-    with_db(&state, |conn| db::add_menu_item(conn, category_id, &name, price_paise))
+    with_master(&state, |conn| db::add_menu_item(conn, category_id, &name, price_paise))
 }
 
 #[tauri::command]
@@ -186,7 +276,7 @@ fn update_menu_item(
     price_paise: i64,
     active: bool,
 ) -> CmdResult<()> {
-    with_db(&state, |conn| {
+    with_master(&state, |conn| {
         db::update_menu_item(conn, item_id, category_id, &name, price_paise, active)
     })
 }
@@ -198,19 +288,19 @@ fn list_tables(state: State<'_, AppState>) -> CmdResult<Vec<db::DiningTable>> {
 
 #[tauri::command]
 fn add_table(state: State<'_, AppState>, name: String, seats: i64) -> CmdResult<i64> {
-    with_db(&state, |conn| db::add_dining_table(conn, &name, seats))
+    with_master(&state, |conn| db::add_dining_table(conn, &name, seats))
 }
 
 #[tauri::command]
 fn update_table(state: State<'_, AppState>, table_id: i64, name: String, seats: i64) -> CmdResult<()> {
-    with_db(&state, |conn| db::update_dining_table(conn, table_id, &name, seats))
+    with_master(&state, |conn| db::update_dining_table(conn, table_id, &name, seats))
 }
 
 #[tauri::command]
 fn set_table_status(state: State<'_, AppState>, table_id: i64, status: String) -> CmdResult<()> {
     let status =
         db::TableStatus::parse(&status).ok_or_else(|| format!("unknown table status {status:?}"))?;
-    with_db(&state, |conn| db::set_table_status(conn, table_id, status))
+    with_master(&state, |conn| db::set_table_status(conn, table_id, status))
 }
 
 #[tauri::command]
@@ -347,24 +437,149 @@ fn get_bill_detail(state: State<'_, AppState>, bill_id: i64) -> CmdResult<db::Bi
     with_db(&state, |conn| db::get_bill_detail(conn, bill_id))
 }
 
+#[tauri::command]
+fn backup_status(state: State<'_, AppState>) -> CmdResult<backup::BackupStatus> {
+    with_backup(&state, |_, service| Ok(service.status(&time::now_kolkata())))
+}
+
+/// Returns the recovery key; the app shows it once.
+#[tauri::command]
+fn backup_set_up(state: State<'_, AppState>, password: String) -> CmdResult<String> {
+    with_backup(&state, |_, service| service.set_up(&password))
+}
+
+#[tauri::command]
+fn backup_unlock(state: State<'_, AppState>, secret: String) -> CmdResult<()> {
+    with_backup(&state, |_, service| service.unlock(&secret))
+}
+
+#[tauri::command]
+fn backup_change_password(
+    state: State<'_, AppState>,
+    current: String,
+    new_password: String,
+) -> CmdResult<()> {
+    with_backup(&state, |_, service| service.change_password(&current, &new_password))
+}
+
+#[tauri::command]
+fn backup_new_recovery_key(state: State<'_, AppState>, current: String) -> CmdResult<String> {
+    with_backup(&state, |_, service| service.new_recovery_key(&current))
+}
+
+#[tauri::command]
+fn backup_add_destination(
+    state: State<'_, AppState>,
+    path: String,
+    label: String,
+    kind: Option<backup::DestinationKind>,
+) -> CmdResult<backup::Destination> {
+    with_backup(&state, |_, service| service.add_destination(&path, &label, kind))
+}
+
+#[tauri::command]
+fn backup_update_destination(
+    state: State<'_, AppState>,
+    id: String,
+    label: String,
+    kind: backup::DestinationKind,
+    enabled: bool,
+) -> CmdResult<()> {
+    with_backup(&state, |_, service| service.update_destination(&id, &label, kind, enabled))
+}
+
+#[tauri::command]
+fn backup_remove_destination(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    with_backup(&state, |_, service| service.remove_destination(&id))
+}
+
+#[tauri::command]
+fn backup_test_destination(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    with_backup(&state, |_, service| service.test_destination(&id))
+}
+
+#[tauri::command]
+fn backup_save_options(state: State<'_, AppState>, options: backup::BackupOptions) -> CmdResult<()> {
+    with_backup(&state, |_, service| service.save_options(options))
+}
+
+/// Writes both files now.
+#[tauri::command]
+fn backup_now(state: State<'_, AppState>) -> CmdResult<Vec<backup::BackupRun>> {
+    with_backup(&state, |conn, service| {
+        let now = time::now_kolkata();
+        let settings = service.run(conn, BackupKind::Settings, "manual", &now)?;
+        let orders = service.run(conn, BackupKind::Orders, "manual", &now)?;
+        Ok(vec![settings, orders])
+    })
+}
+
+#[tauri::command]
+fn is_fresh_install(state: State<'_, AppState>) -> CmdResult<bool> {
+    with_backup(&state, |conn, _| backup::is_fresh_install(conn))
+}
+
+#[tauri::command]
+fn restore_prepare(
+    state: State<'_, AppState>,
+    path: String,
+    secret: String,
+) -> CmdResult<backup::RestorePreview> {
+    with_backup(&state, |conn, service| {
+        service.prepare_restore(conn, Path::new(&path), &secret)
+    })
+}
+
+#[tauri::command]
+fn restore_cancel(state: State<'_, AppState>) -> CmdResult<()> {
+    with_backup(&state, |_, service| {
+        service.cancel_restore();
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn restore_execute(
+    state: State<'_, AppState>,
+    token: String,
+    confirm_text: String,
+    accept_lost_bills: bool,
+) -> CmdResult<backup::RestoreOutcome> {
+    with_backup(&state, |conn, service| {
+        service.execute_restore(conn, &token, &confirm_text, accept_lost_bills, &time::now_kolkata())
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let state = match open_database(app) {
-                Ok((conn, path)) => AppState {
-                    db: Mutex::new(Some(conn)),
-                    path: Some(path),
-                    open_error: None,
-                },
-                Err(error) => AppState {
-                    db: Mutex::new(None),
-                    path: None,
-                    open_error: Some(error),
-                },
+            let dir = data_dir(app);
+            let (db, path, open_error) = match dir.as_deref().map_err(Clone::clone).and_then(open_database) {
+                Ok((conn, path)) => (Some(conn), Some(path), None),
+                Err(error) => (None, None, Some(error)),
             };
-            app.manage(state);
+            let (backup, backup_error) = match dir.as_deref().map_err(Clone::clone).and_then(|dir| {
+                BackupService::open(dir, Box::new(SystemSecretStore)).map_err(|e| e.to_string())
+            }) {
+                Ok(service) => (Some(service), None),
+                Err(error) => (None, Some(error)),
+            };
+            app.manage(AppState {
+                db: Mutex::new(db),
+                path,
+                open_error,
+                backup: Mutex::new(backup),
+                backup_error,
+            });
+            start_backup_timer(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { .. } = event {
+                backup_on_close(&window.state::<AppState>());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             db_status,
@@ -407,6 +622,21 @@ pub fn run() {
             cancel_session,
             list_bills,
             get_bill_detail,
+            backup_status,
+            backup_set_up,
+            backup_unlock,
+            backup_change_password,
+            backup_new_recovery_key,
+            backup_add_destination,
+            backup_update_destination,
+            backup_remove_destination,
+            backup_test_destination,
+            backup_save_options,
+            backup_now,
+            is_fresh_install,
+            restore_prepare,
+            restore_cancel,
+            restore_execute,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Restaurent POS");

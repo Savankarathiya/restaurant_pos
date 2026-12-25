@@ -1,6 +1,8 @@
 import { api } from "../api.js";
+import { checkbox, field, form, saveButton, section, textInput, toggle } from "../forms.js";
 import { formatPercent, parsePercent } from "../money.js";
 import { attempt, el, fill, toast } from "../ui.js";
+import { backupSection } from "./backup.js";
 
 const PAPER_PRESETS = [
   { value: "58", label: "58 mm thermal" },
@@ -44,51 +46,9 @@ export async function renderSettings(app) {
       paymentsSection(methods, reload),
       operationsSection(settings.operations, reload),
       printSection(settings.print, reload),
+      backupSection(app),
       databaseStatus(status),
     ),
-  );
-}
-
-function section(title, ...children) {
-  return el("section", { class: "settings-form" }, el("h3", {}, title), ...children);
-}
-
-function field(label, input, hint) {
-  return el(
-    "div",
-    { class: "form-row" },
-    el("label", {}, label),
-    input,
-    hint ? el("small", { class: "muted" }, hint) : null,
-  );
-}
-
-function textInput(value, attrs = {}) {
-  return el("input", { type: "text", value: value ?? "", ...attrs });
-}
-
-function checkbox(checked) {
-  return el("input", { type: "checkbox", checked });
-}
-
-function toggle(input, label) {
-  return el("label", { class: "toggle" }, input, label);
-}
-
-function saveButton(label) {
-  return el("button", { class: "primary", type: "submit" }, label);
-}
-
-function form(onsubmit, ...children) {
-  return el(
-    "form",
-    {
-      onsubmit: (e) => {
-        e.preventDefault();
-        onsubmit();
-      },
-    },
-    ...children,
   );
 }
 

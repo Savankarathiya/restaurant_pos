@@ -29,6 +29,7 @@ select {
 }
 
 input[type="text"],
+input[type="password"],
 input[type="number"],
 input[type="search"],
 select {
@@ -623,6 +624,7 @@ td.actions {
 }
 
 .settings-form .form-row input[type="text"],
+.settings-form .form-row input[type="password"],
 .settings-form .form-row select,
 .settings-form textarea {
   flex: 1;
@@ -644,7 +646,8 @@ td.actions {
   margin-top: 0.5rem;
 }
 
-.form-row.inline > input[type="text"] {
+.form-row.inline > input[type="text"],
+.form-row.inline > input[type="password"] {
   flex: 1;
 }
 
@@ -710,6 +713,135 @@ table.compact input[type="text"] {
 .status dd {
   margin: 0;
   word-break: break-all;
+}
+
+/* Backup & restore */
+
+.settings-form.wide {
+  grid-column: 1 / -1;
+}
+
+.backup-block {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.backup-block h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+details.backup-block summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
+details.backup-block[open] summary {
+  margin-bottom: 0.5rem;
+}
+
+.backup-block > button,
+details.backup-block > button {
+  margin-top: 0.5rem;
+}
+
+.path {
+  font-family: Consolas, monospace;
+  font-size: 0.85rem;
+  word-break: break-all;
+}
+
+td.actions {
+  white-space: nowrap;
+}
+
+td.actions button + button {
+  margin-left: 0.3rem;
+}
+
+.restore {
+  max-width: 48rem;
+  margin-bottom: 1.25rem;
+}
+
+table.compare th {
+  text-align: left;
+}
+
+.lost-bills {
+  margin: 0.75rem 0;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 0.45);
+}
+
+.modal {
+  max-width: 34rem;
+  padding: 1.25rem 1.5rem;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.25);
+}
+
+.modal h3 {
+  margin-top: 0;
+}
+
+.modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.recovery-key {
+  padding: 0.75rem;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: #f6f8fa;
+  font-family: Consolas, monospace;
+  font-size: 1.2rem;
+  letter-spacing: 0.05em;
+  text-align: center;
+  user-select: all;
+}
+
+.welcome {
+  max-width: 40rem;
+  margin: 3rem auto;
+  text-align: center;
+}
+
+.welcome-choices {
+  display: flex;
+  gap: 1rem;
+  justify-content: center;
+  margin-top: 1.5rem;
+}
+
+.welcome-choices button {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  width: 16rem;
+  padding: 1rem;
+}
+
+.welcome-choices small {
+  opacity: 0.85;
 }
 
 /* Toast */

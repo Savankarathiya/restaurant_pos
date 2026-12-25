@@ -46,8 +46,16 @@ should be configurable per restaurant when it is built.
   modules it pays for (e.g. floor service, printing, aggregators, dashboard).
   The app always runs on the restaurant's own computer, never in the cloud.
 
+## Backup and restore
+
+- **Vendor master key (to decide).** A key held only by us that can open any
+  restaurant's backup, for support when both the password and recovery key
+  are lost. The file format already allows an extra key slot; how the key is
+  kept, who may use it and how restaurants are told about it are still open.
+- **Restore for owners only.** Once staff logins exist, only the owner role
+  may restore or change backup settings.
+
 ## Later slices (not started)
 
 - Dashboard (sales and GST summaries)
-- Backup and restore
 - Aggregator intake (Swiggy/Zomato orders, menu item mapping)
