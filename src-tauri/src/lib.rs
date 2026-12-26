@@ -2,6 +2,7 @@ pub mod backup;
 pub mod db;
 pub mod gst;
 pub mod gstin;
+pub mod intake;
 pub mod register;
 pub mod time;
 
@@ -23,6 +24,8 @@ struct AppState {
     open_error: Option<String>,
     backup: Mutex<Option<BackupService>>,
     backup_error: Option<String>,
+    intake: Mutex<Option<intake::IntakeServer>>,
+    intake_error: Mutex<Option<String>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -83,6 +86,7 @@ fn open_database(dir: &Path) -> Result<(Connection, PathBuf), String> {
     let path = dir.join(DB_FILE_NAME);
     let mut conn = db::open(&path).map_err(|err| err.to_string())?;
     db::migrate(&mut conn, &time::now_kolkata()).map_err(|err| err.to_string())?;
+    db::ensure_pairing_code(&conn).map_err(|err| err.to_string())?;
     Ok((conn, path))
 }
 
@@ -494,6 +498,304 @@ fn get_bill_detail(state: State<'_, AppState>, bill_id: i64) -> CmdResult<db::Bi
     with_db(&state, |conn| db::get_bill_detail(conn, bill_id))
 }
 
+#[derive(serde::Serialize)]
+struct AggregatorLinkStatus {
+    settings: db::AggregatorLinkSettings,
+    addresses: Vec<String>,
+    listening: bool,
+    error: Option<String>,
+}
+
+fn restart_intake(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.intake.lock() {
+        if let Some(server) = guard.take() {
+            server.stop();
+        }
+    }
+    let settings = match with_db(&state, db::load_aggregator_link) {
+        Ok(settings) => settings,
+        Err(error) => {
+            if let Ok(mut slot) = state.intake_error.lock() {
+                *slot = Some(error);
+            }
+            return;
+        }
+    };
+    if !settings.enabled {
+        if let Ok(mut slot) = state.intake_error.lock() {
+            *slot = None;
+        }
+        return;
+    }
+    let handle = app.clone();
+    match intake::start(settings.port as u16, move |method, url, body| {
+        handle_intake(&handle, method, url, body)
+    }) {
+        Ok(server) => {
+            if let Ok(mut guard) = state.intake.lock() {
+                *guard = Some(server);
+            }
+            if let Ok(mut slot) = state.intake_error.lock() {
+                *slot = None;
+            }
+        }
+        Err(error) => {
+            if let Ok(mut slot) = state.intake_error.lock() {
+                *slot = Some(error);
+            }
+        }
+    }
+}
+
+fn handle_intake(app: &AppHandle, method: &str, url: &str, body: &str) -> intake::IntakeReply {
+    let path = url.split('?').next().unwrap_or(url);
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        return intake::IntakeReply {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: intake::tablet_page().to_string(),
+        };
+    }
+    if method == "POST" && path == "/api/orders" {
+        return match receive_tablet_order(app, body) {
+            Ok(order) => intake::IntakeReply {
+                status: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: format!(
+                    "Order {} from {} sent to the POS.",
+                    order.external_order_id, order.channel_label
+                ),
+            },
+            Err(error) => intake::IntakeReply {
+                status: 400,
+                content_type: "text/plain; charset=utf-8",
+                body: error,
+            },
+        };
+    }
+    intake::IntakeReply {
+        status: 404,
+        content_type: "text/plain; charset=utf-8",
+        body: "Not found".into(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TabletOrder {
+    pairing_code: String,
+    channel: String,
+    external_order_id: String,
+    food_value: Option<String>,
+    lines: Vec<TabletLine>,
+}
+
+#[derive(serde::Deserialize)]
+struct TabletLine {
+    item_name: String,
+    quantity: i64,
+    price: String,
+}
+
+fn receive_tablet_order(app: &AppHandle, body: &str) -> CmdResult<db::AggregatorOrder> {
+    let tablet: TabletOrder =
+        serde_json::from_str(body).map_err(|_| "the order could not be read".to_string())?;
+    let state = app.state::<AppState>();
+    with_db(&state, |conn| {
+        let link = db::load_aggregator_link(conn)?;
+        if tablet.pairing_code.trim() != link.pairing_code {
+            return Err(db::DbError::Invalid("the pairing code is wrong".into()));
+        }
+        let mut lines = Vec::new();
+        for line in tablet.lines {
+            let price = parse_rupees(&line.price).map_err(db::DbError::Invalid)?;
+            lines.push(db::AggregatorLineInput {
+                external_id: None,
+                item_name: line.item_name,
+                quantity: line.quantity,
+                unit_price_paise: price,
+            });
+        }
+        let food_value_paise = match tablet.food_value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(text) => Some(parse_rupees(text).map_err(db::DbError::Invalid)?),
+            None => None,
+        };
+        db::receive_aggregator_order(
+            conn,
+            &db::AggregatorOrderInput {
+                channel: tablet.channel,
+                external_order_id: tablet.external_order_id,
+                lines,
+                food_value_paise,
+            },
+            &time::now_kolkata(),
+        )
+    })
+}
+
+fn parse_rupees(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    let (rupees, paise) = match text.split_once('.') {
+        Some((rupees, frac)) if !frac.is_empty() && frac.len() <= 2 && frac.chars().all(|c| c.is_ascii_digit()) => {
+            let padded = format!("{frac:0<2}");
+            (rupees, padded.parse::<i64>().unwrap_or(-1))
+        }
+        Some(_) => return Err("enter the price in rupees, like 120 or 120.50".into()),
+        None => (text, 0),
+    };
+    if rupees.is_empty() || !rupees.chars().all(|c| c.is_ascii_digit()) || paise < 0 {
+        return Err("enter the price in rupees, like 120 or 120.50".into());
+    }
+    let rupees: i64 = rupees
+        .parse()
+        .map_err(|_| "enter the price in rupees, like 120 or 120.50".to_string())?;
+    rupees
+        .checked_mul(100)
+        .and_then(|value| value.checked_add(paise))
+        .ok_or_else(|| "that price is too large".into())
+}
+
+#[tauri::command]
+fn list_aggregator_channels(
+    state: State<'_, AppState>,
+    enabled_only: bool,
+) -> CmdResult<Vec<db::AggregatorChannel>> {
+    with_db(&state, |conn| db::list_aggregator_channels(conn, enabled_only))
+}
+
+#[tauri::command]
+fn set_aggregator_channel_enabled(
+    state: State<'_, AppState>,
+    code: String,
+    enabled: bool,
+) -> CmdResult<()> {
+    with_master(&state, |conn| db::set_aggregator_channel_enabled(conn, &code, enabled))
+}
+
+#[tauri::command]
+fn add_aggregator_channel(state: State<'_, AppState>, label: String) -> CmdResult<String> {
+    with_master(&state, |conn| db::add_aggregator_channel(conn, &label))
+}
+
+#[tauri::command]
+fn aggregator_link_status(state: State<'_, AppState>) -> CmdResult<AggregatorLinkStatus> {
+    let settings = with_db(&state, db::load_aggregator_link)?;
+    let listening = state
+        .intake
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|server| server.port() == settings.port as u16))
+        .unwrap_or(false);
+    let error = state.intake_error.lock().ok().and_then(|slot| slot.clone());
+    Ok(AggregatorLinkStatus {
+        settings,
+        addresses: intake::lan_addresses(),
+        listening,
+        error,
+    })
+}
+
+#[tauri::command]
+fn save_aggregator_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: db::AggregatorLinkSettings,
+) -> CmdResult<()> {
+    with_master(&state, |conn| db::save_aggregator_link(conn, &settings))?;
+    restart_intake(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn new_aggregator_pairing_code(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
+    let code = with_master(&state, |conn| {
+        let mut settings = db::load_aggregator_link(conn)?;
+        settings.pairing_code = db::new_pairing_code();
+        db::save_aggregator_link(conn, &settings)?;
+        Ok(settings.pairing_code)
+    })?;
+    restart_intake(&app);
+    Ok(code)
+}
+
+#[tauri::command]
+fn list_menu_mappings(state: State<'_, AppState>) -> CmdResult<Vec<db::MenuMapping>> {
+    with_db(&state, db::list_menu_mappings)
+}
+
+#[tauri::command]
+fn save_menu_mapping(
+    state: State<'_, AppState>,
+    channel: String,
+    external_id: String,
+    external_name: String,
+    menu_item_id: i64,
+) -> CmdResult<()> {
+    with_master(&state, |conn| {
+        db::save_menu_mapping(conn, &channel, &external_id, &external_name, menu_item_id)
+    })
+}
+
+#[tauri::command]
+fn delete_menu_mapping(state: State<'_, AppState>, mapping_id: i64) -> CmdResult<()> {
+    with_master(&state, |conn| db::delete_menu_mapping(conn, mapping_id))
+}
+
+#[tauri::command]
+fn receive_aggregator_order(
+    state: State<'_, AppState>,
+    order: db::AggregatorOrderInput,
+) -> CmdResult<db::AggregatorOrder> {
+    with_db(&state, |conn| db::receive_aggregator_order(conn, &order, &time::now_kolkata()))
+}
+
+#[tauri::command]
+fn set_aggregator_food_value(
+    state: State<'_, AppState>,
+    order_id: i64,
+    food_value_paise: i64,
+) -> CmdResult<()> {
+    with_db(&state, |conn| db::set_aggregator_food_value(conn, order_id, food_value_paise))
+}
+
+#[tauri::command]
+fn accept_aggregator_order(
+    state: State<'_, AppState>,
+    order_id: i64,
+) -> CmdResult<Option<db::KotDocument>> {
+    with_db(&state, |conn| {
+        let kot_id = db::accept_aggregator_order(conn, order_id, &time::now_kolkata())?;
+        kot_id.map(|id| db::kot_document(conn, id)).transpose()
+    })
+}
+
+#[tauri::command]
+fn advance_aggregator_order(
+    state: State<'_, AppState>,
+    order_id: i64,
+) -> CmdResult<db::AggregatorOrder> {
+    with_db(&state, |conn| db::advance_aggregator_order(conn, order_id, &time::now_kolkata()))
+}
+
+#[tauri::command]
+fn cancel_aggregator_order(
+    state: State<'_, AppState>,
+    order_id: i64,
+    reason: Option<String>,
+) -> CmdResult<()> {
+    with_db(&state, |conn| {
+        db::cancel_aggregator_order(conn, order_id, reason.as_deref(), &time::now_kolkata())
+    })
+}
+
+#[tauri::command]
+fn list_aggregator_orders(
+    state: State<'_, AppState>,
+    include_closed: bool,
+) -> CmdResult<Vec<db::AggregatorOrder>> {
+    with_db(&state, |conn| db::list_aggregator_orders(conn, include_closed))
+}
+
 #[tauri::command]
 fn backup_status(state: State<'_, AppState>) -> CmdResult<backup::BackupStatus> {
     with_backup(&state, |_, service| Ok(service.status(&time::now_kolkata())))
@@ -629,8 +931,11 @@ pub fn run() {
                 open_error,
                 backup: Mutex::new(backup),
                 backup_error,
+                intake: Mutex::new(None),
+                intake_error: Mutex::new(None),
             });
             start_backup_timer(app.handle().clone());
+            restart_intake(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -684,6 +989,21 @@ pub fn run() {
             dashboard_periods,
             dashboard_report,
             export_dashboard_register,
+            list_aggregator_channels,
+            set_aggregator_channel_enabled,
+            add_aggregator_channel,
+            aggregator_link_status,
+            save_aggregator_link,
+            new_aggregator_pairing_code,
+            list_menu_mappings,
+            save_menu_mapping,
+            delete_menu_mapping,
+            receive_aggregator_order,
+            set_aggregator_food_value,
+            accept_aggregator_order,
+            advance_aggregator_order,
+            cancel_aggregator_order,
+            list_aggregator_orders,
             backup_status,
             backup_set_up,
             backup_unlock,

@@ -40,6 +40,10 @@ export async function renderSession(app, sessionId) {
   if (!state.session) return app.show(app.current);
   state.payment = state.methods[0]?.code ?? null;
 
+  if (state.session.kind === "aggregator") {
+    toast("Open this aggregator order on the Aggregators tab.");
+    return app.show("aggregators");
+  }
   if (state.session.status !== "open") {
     if (state.session.bill_id) return app.openBill(state.session.bill_id);
     toast("This order is already closed.");

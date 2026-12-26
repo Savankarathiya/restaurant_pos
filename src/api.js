@@ -60,6 +60,25 @@ export const api = {
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
   printBill: (billId) => invoke("print_bill", { billId }),
 
+  listAggregatorChannels: (enabledOnly) => invoke("list_aggregator_channels", { enabledOnly }),
+  setAggregatorChannelEnabled: (code, enabled) =>
+    invoke("set_aggregator_channel_enabled", { code, enabled }),
+  addAggregatorChannel: (label) => invoke("add_aggregator_channel", { label }),
+  aggregatorLinkStatus: () => invoke("aggregator_link_status"),
+  saveAggregatorLink: (settings) => invoke("save_aggregator_link", { settings }),
+  newAggregatorPairingCode: () => invoke("new_aggregator_pairing_code"),
+  listMenuMappings: () => invoke("list_menu_mappings"),
+  saveMenuMapping: (channel, externalId, externalName, menuItemId) =>
+    invoke("save_menu_mapping", { channel, externalId, externalName, menuItemId }),
+  deleteMenuMapping: (mappingId) => invoke("delete_menu_mapping", { mappingId }),
+  receiveAggregatorOrder: (order) => invoke("receive_aggregator_order", { order }),
+  setAggregatorFoodValue: (orderId, foodValuePaise) =>
+    invoke("set_aggregator_food_value", { orderId, foodValuePaise }),
+  acceptAggregatorOrder: (orderId) => invoke("accept_aggregator_order", { orderId }),
+  advanceAggregatorOrder: (orderId) => invoke("advance_aggregator_order", { orderId }),
+  cancelAggregatorOrder: (orderId, reason) => invoke("cancel_aggregator_order", { orderId, reason }),
+  listAggregatorOrders: (includeClosed) => invoke("list_aggregator_orders", { includeClosed }),
+
   dashboardPeriods: () => invoke("dashboard_periods"),
   dashboardReport: (from, to) => invoke("dashboard_report", { from, to }),
   exportDashboardRegister: (from, to, path, format) =>

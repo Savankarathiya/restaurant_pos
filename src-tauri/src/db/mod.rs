@@ -1,3 +1,4 @@
+mod aggregator;
 mod billing;
 mod dashboard;
 mod floor;
@@ -9,6 +10,7 @@ mod profile;
 mod schema;
 mod settings;
 
+pub use aggregator::*;
 pub use billing::*;
 pub use dashboard::*;
 pub use floor::*;

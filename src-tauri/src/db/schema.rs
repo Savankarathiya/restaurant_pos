@@ -442,10 +442,50 @@ END;
 DROP TRIGGER bills_cash_consistency;
 ";
 
+/// Aggregator intake: Swiggy and Zomato channels, ticket lines, menu mapping
+/// names, and the local link a phone or tablet uses to send orders.
+pub const MIGRATION_V5: &str = "
+ALTER TABLE menu_item_map ADD COLUMN external_name TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE aggregator_channels (
+    code    TEXT PRIMARY KEY
+            CHECK (length(code) BETWEEN 1 AND 32 AND code NOT GLOB '*[^a-z0-9_]*'),
+    label   TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (trim(label) <> ''),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
+);
+INSERT INTO aggregator_channels (code, label, enabled) VALUES
+    ('swiggy', 'Swiggy', 1),
+    ('zomato', 'Zomato', 1);
+
+CREATE TABLE aggregator_order_lines (
+    id               INTEGER PRIMARY KEY,
+    order_id         INTEGER NOT NULL REFERENCES aggregator_orders (id),
+    external_id      TEXT,
+    item_name        TEXT NOT NULL CHECK (trim(item_name) <> ''),
+    menu_item_id     INTEGER REFERENCES menu_items (id),
+    quantity         INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_paise INTEGER NOT NULL CHECK (unit_price_paise >= 0),
+    line_total_paise INTEGER NOT NULL CHECK (line_total_paise = quantity * unit_price_paise)
+);
+CREATE INDEX idx_aggregator_order_lines_order ON aggregator_order_lines (order_id);
+
+ALTER TABLE aggregator_orders ADD COLUMN food_value_overridden INTEGER NOT NULL DEFAULT 0
+    CHECK (food_value_overridden IN (0, 1));
+
+CREATE TABLE aggregator_link (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled      INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    port         INTEGER NOT NULL DEFAULT 17840 CHECK (port BETWEEN 1024 AND 65535),
+    pairing_code TEXT NOT NULL CHECK (length(pairing_code) = 6 AND pairing_code NOT GLOB '*[^0-9]*')
+);
+INSERT INTO aggregator_link (id, enabled, port, pairing_code) VALUES (1, 1, 17840, '000000');
+";
+
 /// `(version, sql)` in order. Index `n` holds the migration to version `n + 1`.
 pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
 ];

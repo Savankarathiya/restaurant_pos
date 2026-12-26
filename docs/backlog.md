@@ -55,6 +55,6 @@ should be configurable per restaurant when it is built.
 - **Restore for owners only.** Once staff logins exist, only the owner role
   may restore or change backup settings.
 
-## Later slices (not started)
+## Aggregators
 
-- Aggregator intake (Swiggy/Zomato orders, menu item mapping)
+- **Live Swiggy or Zomato connection.** Partner access is required before the POS, or a phone or tablet, can pull orders automatically. Until then, staff enter orders on the POS or on the tablet page.

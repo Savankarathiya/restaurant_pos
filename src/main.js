@@ -4,18 +4,12 @@ import { el, formatTime } from "./ui.js";
 import { renderWelcome } from "./views/backup.js";
 import { renderBillDetail, renderBills } from "./views/bills.js";
 import { renderDashboard } from "./views/dashboard.js";
+import { renderAggregators } from "./views/aggregators.js";
 import { renderFloor } from "./views/floor.js";
 import { renderMenu } from "./views/menu.js";
 import { renderOrders } from "./views/orders.js";
 import { renderSession } from "./views/session.js";
 import { renderSettings } from "./views/settings.js";
-
-function renderStub(app, label) {
-  app.panel.replaceChildren(
-    el("div", { class: "view-header" }, el("h2", {}, label)),
-    el("p", { class: "muted" }, "Not built yet."),
-  );
-}
 
 const HEADER_REFRESH_MS = 60_000;
 
@@ -25,7 +19,7 @@ const TABS = [
   { id: "menu", label: "Menu", render: renderMenu },
   { id: "bills", label: "Bills", render: renderBills },
   { id: "dashboard", label: "Dashboard", render: renderDashboard },
-  { id: "aggregators", label: "Aggregators", render: (app) => renderStub(app, "Aggregators") },
+  { id: "aggregators", label: "Aggregators", render: renderAggregators },
   { id: "settings", label: "Settings", render: renderSettings },
 ];
 

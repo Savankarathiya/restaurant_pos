@@ -257,6 +257,18 @@ h3 {
   font-size: 1rem;
 }
 
+.aggregator-order {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 0.75rem;
+  background: #fff;
+}
+
+.aggregator-order .view-header {
+  margin-bottom: 0.5rem;
+}
+
 .inline-form {
   display: flex;
   flex-wrap: wrap;
