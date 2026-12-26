@@ -481,6 +481,14 @@ CREATE TABLE aggregator_link (
 INSERT INTO aggregator_link (id, enabled, port, pairing_code) VALUES (1, 1, 17840, '000000');
 ";
 
+/// Silent printing: bill and KOT printers chosen in Settings.
+pub const MIGRATION_V6: &str = "
+ALTER TABLE shop_settings ADD COLUMN silent_print INTEGER NOT NULL DEFAULT 0
+    CHECK (silent_print IN (0, 1));
+ALTER TABLE shop_settings ADD COLUMN bill_printer TEXT NOT NULL DEFAULT '';
+ALTER TABLE shop_settings ADD COLUMN kot_printer TEXT NOT NULL DEFAULT '';
+";
+
 /// `(version, sql)` in order. Index `n` holds the migration to version `n + 1`.
 pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
@@ -488,4 +496,5 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
 ];

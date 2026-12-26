@@ -1054,3 +1054,99 @@ table.compare th {
     padding-right: 0.6em;
   }
 }
+
+/* Silent printing snapshots the page, so the receipt is shown on screen too. */
+body.printing > *:not(#print-root) {
+  display: none !important;
+}
+
+body.printing #print-root {
+  display: block;
+  color: #000;
+  background: #fff;
+  font-family: "Segoe UI", Arial, sans-serif;
+  font-size: var(--print-font, 10pt);
+}
+
+body.printing .print-doc {
+  width: var(--paper-width, 80mm);
+  padding: var(--paper-margin, 2mm);
+  break-after: page;
+}
+
+body.printing .print-doc h1 {
+  margin: 0 0 0.2em;
+  font-size: 1.4em;
+}
+
+body.printing .print-doc h2 {
+  margin: 0.2em 0;
+  font-size: 1.15em;
+}
+
+body.printing .print-doc p {
+  margin: 0.1em 0;
+}
+
+body.printing .print-doc .small {
+  font-size: 0.9em;
+}
+
+body.printing .print-doc .strong {
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+body.printing .print-doc .pre {
+  white-space: pre-line;
+}
+
+body.printing .print-doc hr {
+  border: none;
+  border-top: 1px dashed #000;
+  margin: 0.4em 0;
+}
+
+body.printing .print-doc table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+body.printing .print-doc th,
+body.printing .print-doc td {
+  padding: 0.1em 0.15em;
+  border: none;
+  color: #000;
+  font-size: 1em;
+  vertical-align: top;
+}
+
+body.printing .print-doc th {
+  border-bottom: 1px solid #000;
+  font-weight: 600;
+}
+
+body.printing .print-doc tr.grand td {
+  border-top: 1px solid #000;
+  font-weight: 700;
+  font-size: 1.15em;
+}
+
+body.printing .print-doc .customer {
+  margin-top: 0.3em;
+}
+
+body.printing .print-doc .footer {
+  margin-top: 0.6em;
+}
+
+body.printing .kot .kot-lines td {
+  font-size: 1.2em;
+  font-weight: 600;
+}
+
+body.printing .kot .kot-lines td.qty {
+  width: 3em;
+  text-align: right;
+  padding-right: 0.6em;
+}

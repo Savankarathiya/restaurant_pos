@@ -290,7 +290,7 @@ pub fn save_operation_settings(
 
 pub const PAPER_PRESETS_MM: &[i64] = &[58, 80, 210];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrintSettings {
     pub paper_width_mm: i64,
     pub font_size_pt: i64,
@@ -301,12 +301,27 @@ pub struct PrintSettings {
     pub mark_duplicate: bool,
     pub bill_copies: i64,
     pub kot_copies: i64,
+    pub silent_print: bool,
+    pub bill_printer: String,
+    pub kot_printer: String,
+}
+
+fn clean_printer(value: &str) -> Result<String> {
+    let name = value.trim();
+    if name.len() > 220 {
+        return invalid("printer name is too long");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return invalid("printer name cannot contain control characters");
+    }
+    Ok(name.to_string())
 }
 
 pub fn load_print_settings(conn: &Connection) -> Result<PrintSettings> {
     Ok(conn.query_row(
         "SELECT paper_width_mm, print_font_size_pt, print_margin_mm, print_show_customer,
-                print_show_sac, print_show_footer, print_mark_duplicate, bill_copies, kot_copies
+                print_show_sac, print_show_footer, print_mark_duplicate, bill_copies, kot_copies,
+                silent_print, bill_printer, kot_printer
          FROM shop_settings WHERE id = 1",
         [],
         |row| {
@@ -320,6 +335,9 @@ pub fn load_print_settings(conn: &Connection) -> Result<PrintSettings> {
                 mark_duplicate: row.get(6)?,
                 bill_copies: row.get(7)?,
                 kot_copies: row.get(8)?,
+                silent_print: row.get(9)?,
+                bill_printer: row.get(10)?,
+                kot_printer: row.get(11)?,
             })
         },
     )?)
@@ -343,11 +361,17 @@ pub fn save_print_settings(conn: &Connection, settings: &PrintSettings, now: &st
     if !(1..=5).contains(&s.bill_copies) || !(1..=5).contains(&s.kot_copies) {
         return invalid("copies must be between 1 and 5");
     }
+    let bill_printer = clean_printer(&s.bill_printer)?;
+    let kot_printer = clean_printer(&s.kot_printer)?;
+    if s.silent_print && bill_printer.is_empty() {
+        return invalid("choose a bill printer before turning on silent printing");
+    }
     conn.execute(
         "UPDATE shop_settings
          SET paper_width_mm = ?1, print_font_size_pt = ?2, print_margin_mm = ?3,
              print_show_customer = ?4, print_show_sac = ?5, print_show_footer = ?6,
-             print_mark_duplicate = ?7, bill_copies = ?8, kot_copies = ?9
+             print_mark_duplicate = ?7, bill_copies = ?8, kot_copies = ?9,
+             silent_print = ?10, bill_printer = ?11, kot_printer = ?12
          WHERE id = 1",
         params![
             s.paper_width_mm,
@@ -359,6 +383,9 @@ pub fn save_print_settings(conn: &Connection, settings: &PrintSettings, now: &st
             s.mark_duplicate,
             s.bill_copies,
             s.kot_copies,
+            s.silent_print,
+            bill_printer,
+            kot_printer,
         ],
     )?;
     touch(conn, now)

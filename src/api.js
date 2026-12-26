@@ -58,7 +58,10 @@ export const api = {
     invoke("merge_sessions", { fromSessionId, intoSessionId }),
   listBills: (limit) => invoke("list_bills", { limit }),
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
-  printBill: (billId) => invoke("print_bill", { billId }),
+  previewBillPrint: (billId) => invoke("preview_bill_print", { billId }),
+  recordBillPrint: (billId) => invoke("record_bill_print", { billId }),
+  listPrinters: () => invoke("list_printers"),
+  printSilent: (printer, paperWidthMm) => invoke("print_silent", { printer, paperWidthMm }),
 
   listAggregatorChannels: (enabledOnly) => invoke("list_aggregator_channels", { enabledOnly }),
   setAggregatorChannelEnabled: (code, enabled) =>

@@ -454,6 +454,46 @@ fn print_settings_are_validated() {
 }
 
 #[test]
+fn silent_printing_needs_a_bill_printer_and_can_share_it_with_the_kitchen() {
+    let conn = shop();
+    let mut print = db::load_print_settings(&conn).unwrap();
+    assert!(!print.silent_print);
+    assert!(print.bill_printer.is_empty());
+    assert!(print.kot_printer.is_empty());
+
+    print.silent_print = true;
+    assert!(is_invalid(db::save_print_settings(&conn, &print, NOW)));
+
+    print.bill_printer = "  Counter  ".into();
+    print.kot_printer = "".into();
+    db::save_print_settings(&conn, &print, NOW).unwrap();
+    let saved = db::load_print_settings(&conn).unwrap();
+    assert!(saved.silent_print);
+    assert_eq!(saved.bill_printer, "Counter");
+    assert_eq!(saved.kot_printer, "");
+
+    print.kot_printer = "Kitchen".into();
+    db::save_print_settings(&conn, &print, LATER).unwrap();
+    assert_eq!(db::load_print_settings(&conn).unwrap().kot_printer, "Kitchen");
+}
+
+#[test]
+fn a_bill_print_is_counted_only_when_it_is_recorded() {
+    let conn = shop();
+    let bill = bill_one(&conn, 12_000, NOW);
+    let preview = db::preview_invoice(&conn, bill.id).unwrap();
+    assert_eq!(preview.print_number, 1);
+    assert!(!preview.duplicate);
+    assert_eq!(db::get_bill_detail(&conn, bill.id).unwrap().print_count, 0);
+
+    assert_eq!(db::record_bill_print(&conn, bill.id, NOW).unwrap(), 1);
+    let reprint = db::preview_invoice(&conn, bill.id).unwrap();
+    assert_eq!(reprint.print_number, 2);
+    assert!(reprint.duplicate);
+    assert_eq!(db::get_bill_detail(&conn, bill.id).unwrap().print_count, 1);
+}
+
+#[test]
 fn reprints_are_marked_duplicate_and_counted() {
     let conn = shop();
     let bill = bill_one(&conn, 12_000, NOW);
@@ -635,6 +675,8 @@ fn migrating_v2_to_v3_keeps_existing_bills_unchanged() {
     assert!(!settings.gst.round_off_enabled);
     assert_eq!(settings.numbering.reset, BillNumberReset::FinancialYear);
     assert_eq!(settings.print.paper_width_mm, 80);
+    assert!(!settings.print.silent_print);
+    assert!(settings.print.bill_printer.is_empty());
     assert!(settings.operations.kot_enabled);
 
     // Old bills without a profile print with the first profile saved.

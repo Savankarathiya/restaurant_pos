@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { formatPaise, formatPercent, parsePercent, parseRupees } from "../money.js";
-import { printInvoice, printKot } from "../print.js";
+import { printKot, printSavedBill } from "../print.js";
 import { attempt, el, fill, formatTime, sessionLabel, toast } from "../ui.js";
 
 export async function renderSession(app, sessionId) {
@@ -96,7 +96,7 @@ export async function renderSession(app, sessionId) {
               async (tableId) => {
                 const note = await attempt(() => api.moveSession(sessionId, tableId));
                 if (note === undefined) return;
-                if (note) await printKot(note);
+                if (note) await attempt(() => printKot(note));
                 toast("Order moved");
                 renderSession(app, sessionId);
               },
@@ -120,7 +120,7 @@ export async function renderSession(app, sessionId) {
                 const result = await attempt(() => api.mergeSessions(sessionId, target.open_session_id));
                 if (!result) return;
                 const [into, note] = result;
-                if (note) await printKot(note);
+                if (note) await attempt(() => printKot(note));
                 toast(`Merged into ${target.name}`);
                 app.openSession(into);
               },
@@ -356,7 +356,7 @@ export async function renderSession(app, sessionId) {
               state.busy = false;
               if (doc) {
                 toast(`KOT #${doc.kot.kot_number} sent`);
-                await printKot(doc);
+                await attempt(() => printKot(doc));
               }
               await renderOrder();
             },
@@ -378,7 +378,7 @@ export async function renderSession(app, sessionId) {
                   title: `Reprint KOT #${kot.kot_number} (${formatTime(kot.printed_at)})`,
                   onclick: async () => {
                     const doc = await attempt(() => api.reprintKot(kot.id));
-                    if (doc) await printKot(doc, { reprint: true });
+                    if (doc) await attempt(() => printKot(doc, { reprint: true }));
                   },
                 },
                 `#${kot.kot_number}`,
@@ -767,8 +767,7 @@ export async function renderSession(app, sessionId) {
     if (!bill) return reload();
     toast(`Bill ${bill.bill_number} saved`);
     if (print) {
-      const doc = await attempt(() => api.printBill(bill.id));
-      if (doc) await printInvoice(doc);
+      await attempt(() => printSavedBill(bill.id));
     }
     app.openBill(bill.id);
   }

@@ -1,3 +1,4 @@
+import { api } from "./api.js";
 import { formatPaise, formatPercent } from "./money.js";
 import { el, formatTime, sessionLabel } from "./ui.js";
 
@@ -15,19 +16,32 @@ function applyPageSettings(settings) {
     }`;
 }
 
-/** Sends the documents to Windows printing, one page break between copies. */
-function sendToPrinter(settings, copies) {
+function printerFor(settings, kind) {
+  if (kind === "kot" && settings.kot_printer) return settings.kot_printer;
+  return settings.bill_printer;
+}
+
+function nextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+/** Sends the documents to the printer, one page break between copies. */
+async function sendToPrinter(settings, copies, kind) {
   const root = document.getElementById("print-root");
   applyPageSettings(settings);
   root.replaceChildren(...copies);
-  // Let layout settle before opening the dialog.
-  return new Promise((resolve) => {
-    requestAnimationFrame(() => {
+  document.body.classList.add("printing");
+  try {
+    await nextFrame();
+    if (settings.silent_print) {
+      await api.printSilent(printerFor(settings, kind), settings.paper_width_mm);
+    } else {
       window.print();
-      root.replaceChildren();
-      resolve();
-    });
-  });
+    }
+  } finally {
+    document.body.classList.remove("printing");
+    root.replaceChildren();
+  }
 }
 
 const row = (label, value, cls) =>
@@ -150,7 +164,19 @@ export function printInvoice(doc) {
   return sendToPrinter(
     doc.settings,
     Array.from({ length: copies }, () => invoiceCopy(doc)),
+    "bill",
   );
+}
+
+/**
+ * Shows the bill, prints it, and records the print only after the printer
+ * accepts the job.
+ */
+export async function printSavedBill(billId) {
+  const doc = await api.previewBillPrint(billId);
+  await printInvoice(doc);
+  await api.recordBillPrint(billId);
+  return doc;
 }
 
 function kotCopy(doc, reprint) {
@@ -191,5 +217,19 @@ export function printKot(doc, { reprint = false } = {}) {
   return sendToPrinter(
     doc.settings,
     Array.from({ length: copies }, () => kotCopy(doc, reprint)),
+    "kot",
   );
+}
+
+/** Prints a short sample so the chosen printer can be checked from Settings. */
+export function printTestTicket(settings, kind) {
+  const title = kind === "kot" ? "KOT printer test" : "Bill printer test";
+  const ticket = el(
+    "article",
+    { class: "print-doc" },
+    el("h2", { class: "center" }, title),
+    el("p", { class: "center" }, "Restaurent POS"),
+    el("p", { class: "center small" }, "If you can read this, the printer is ready."),
+  );
+  return sendToPrinter(settings, [ticket], kind);
 }

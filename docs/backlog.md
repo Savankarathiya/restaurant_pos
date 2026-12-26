@@ -21,10 +21,6 @@ should be configurable per restaurant when it is built.
 - **Logo on invoice.** Print the restaurant's logo at the top of the bill.
 - **UPI payment QR on the bill.** Print a QR code for the bill amount.
 - **Aggregator order printing.**
-- **Silent printing to a saved printer.** Skip the Windows print dialog and
-  print straight to a printer chosen in Settings (separate bill and KOT
-  printers). This also lets the app know whether a print was cancelled; today
-  every print attempt is counted, even if the dialog is cancelled.
 
 ## Floor service
 

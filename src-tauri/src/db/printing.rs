@@ -95,16 +95,23 @@ pub fn preview_invoice(conn: &Connection, bill_id: i64) -> Result<InvoiceDocumen
 /// Builds the invoice and records the print. The first print is the
 /// original; later ones are marked DUPLICATE if that setting is on.
 pub fn print_bill(conn: &Connection, bill_id: i64, now: &str) -> Result<InvoiceDocument> {
+    let document = preview_invoice(conn, bill_id)?;
+    record_bill_print(conn, bill_id, now)?;
+    Ok(document)
+}
+
+/// Records a successful print. Call this only after the printer accepted the job,
+/// so a cancelled or failed print is not counted and the next print is not
+/// marked DUPLICATE.
+pub fn record_bill_print(conn: &Connection, bill_id: i64, now: &str) -> Result<i64> {
     require_timestamp(now)?;
-    let tx = conn.unchecked_transaction()?;
-    let earlier = print_count(&tx, bill_id)?;
-    let document = build_invoice(&tx, bill_id, earlier)?;
-    tx.execute(
+    // Rejects aggregator bills and missing profiles the same way a print does.
+    preview_invoice(conn, bill_id)?;
+    conn.execute(
         "INSERT INTO bill_prints (bill_id, printed_at) VALUES (?1, ?2)",
         params![bill_id, now],
     )?;
-    tx.commit()?;
-    Ok(document)
+    print_count(conn, bill_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

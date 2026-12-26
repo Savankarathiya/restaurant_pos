@@ -3,6 +3,7 @@ pub mod db;
 pub mod gst;
 pub mod gstin;
 pub mod intake;
+pub mod printer;
 pub mod register;
 pub mod time;
 
@@ -440,6 +441,34 @@ fn reprint_kot(state: State<'_, AppState>, kot_id: i64) -> CmdResult<db::KotDocu
 #[tauri::command]
 fn print_bill(state: State<'_, AppState>, bill_id: i64) -> CmdResult<db::InvoiceDocument> {
     with_db(&state, |conn| db::print_bill(conn, bill_id, &time::now_kolkata()))
+}
+
+#[tauri::command]
+fn preview_bill_print(state: State<'_, AppState>, bill_id: i64) -> CmdResult<db::InvoiceDocument> {
+    with_db(&state, |conn| db::preview_invoice(conn, bill_id))
+}
+
+#[tauri::command]
+fn record_bill_print(state: State<'_, AppState>, bill_id: i64) -> CmdResult<i64> {
+    with_db(&state, |conn| db::record_bill_print(conn, bill_id, &time::now_kolkata()))
+}
+
+#[tauri::command]
+fn list_printers() -> CmdResult<Vec<printer::InstalledPrinter>> {
+    printer::list_printers()
+}
+
+#[tauri::command]
+async fn print_silent(
+    window: tauri::WebviewWindow,
+    printer: String,
+    paper_width_mm: i64,
+) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        printer::print_silent(&window, &printer, paper_width_mm)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -962,6 +991,10 @@ pub fn run() {
             list_kots,
             reprint_kot,
             print_bill,
+            preview_bill_print,
+            record_bill_print,
+            list_printers,
+            print_silent,
             list_menu_categories,
             add_menu_category,
             rename_menu_category,

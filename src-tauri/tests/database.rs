@@ -59,10 +59,10 @@ fn migration_leaves_gst_mode_null_schema_v1_sqlite_3_55_0() {
 fn full_migration_reaches_current_schema_with_gst_mode_still_null() {
     let conn = migrated();
     assert_eq!(db::schema_version(&conn).unwrap(), db::SCHEMA_VERSION);
-    assert_eq!(db::SCHEMA_VERSION, 5);
+    assert_eq!(db::SCHEMA_VERSION, 6);
     assert_eq!(db::load_gst_settings(&conn).unwrap().gst_price_mode, None);
     let status = db::status(&conn, None).unwrap();
-    assert_eq!(status.schema_version, Some(5));
+    assert_eq!(status.schema_version, Some(6));
     assert_eq!(status.gst_price_mode, None);
     let versions: Vec<i64> = conn
         .prepare("SELECT version FROM schema_migrations ORDER BY version")
@@ -71,7 +71,7 @@ fn full_migration_reaches_current_schema_with_gst_mode_still_null() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]

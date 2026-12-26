@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { formatPaise } from "../money.js";
-import { printInvoice } from "../print.js";
+import { printSavedBill } from "../print.js";
 import { attempt, el, formatTime, sessionLabel, toast } from "../ui.js";
 import { totalsTable } from "./session.js";
 
@@ -84,9 +84,8 @@ export async function renderBillDetail(app, billId) {
             {
               class: "primary",
               onclick: async () => {
-                const doc = await attempt(() => api.printBill(bill.id));
+                const doc = await attempt(() => printSavedBill(bill.id));
                 if (!doc) return;
-                await printInvoice(doc);
                 if (doc.duplicate) toast(`Printed as duplicate (print ${doc.print_number})`);
                 renderBillDetail(app, billId);
               },

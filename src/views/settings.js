@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { checkbox, field, form, saveButton, section, textInput, toggle } from "../forms.js";
 import { formatPercent, parsePercent } from "../money.js";
 import { attempt, el, fill, toast } from "../ui.js";
+import { printTestTicket } from "../print.js";
 import { backupSection } from "./backup.js";
 
 const PAPER_PRESETS = [
@@ -19,10 +20,11 @@ export async function renderSettings(app) {
       api.listStates(),
       api.listPaymentMethods(false),
       api.dbStatus(),
+      api.listPrinters(),
     ]),
   );
   if (!loaded) return;
-  const [settings, profile, states, methods, status] = loaded;
+  const [settings, profile, states, methods, status, printers] = loaded;
 
   const reload = async (message) => {
     toast(message);
@@ -45,7 +47,7 @@ export async function renderSettings(app) {
       numberingSection(settings.numbering, reload),
       paymentsSection(methods, reload),
       operationsSection(settings.operations, reload),
-      printSection(settings.print, reload),
+      printSection(settings.print, printers, reload),
       backupSection(app),
       databaseStatus(status),
     ),
@@ -343,7 +345,42 @@ function operationsSection(ops, reload) {
 
 // ------------------------------------------------------------------- Printing
 
-function printSection(print, reload) {
+function printerSelect(printers, selected, emptyLabel) {
+  const names = printers.map((printer) => printer.name);
+  const options = [
+    el("option", { value: "", selected: selected === "" }, emptyLabel),
+    ...printers.map((printer) =>
+      el(
+        "option",
+        { value: printer.name, selected: printer.name === selected },
+        printer.is_default ? `${printer.name} (Windows default)` : printer.name,
+      ),
+    ),
+  ];
+  if (selected && !names.includes(selected)) {
+    options.push(el("option", { value: selected, selected: true }, `${selected} (not found)`));
+  }
+  return el("select", {}, options);
+}
+
+function currentPrintSettings(print, fields) {
+  return {
+    paper_width_mm: Number(fields.width.value),
+    font_size_pt: Number(fields.font.value),
+    margin_mm: Number(fields.margin.value),
+    show_customer: fields.showCustomer.checked,
+    show_sac: fields.showSac.checked,
+    show_footer: fields.showFooter.checked,
+    mark_duplicate: fields.duplicate.checked,
+    bill_copies: Number(fields.billCopies.value),
+    kot_copies: Number(fields.kotCopies.value),
+    silent_print: fields.silent.checked,
+    bill_printer: fields.billPrinter.value,
+    kot_printer: fields.kotPrinter.value,
+  };
+}
+
+function printSection(print, printers, reload) {
   const presetValue = PAPER_PRESETS.some((p) => p.value === String(print.paper_width_mm))
     ? String(print.paper_width_mm)
     : "custom";
@@ -370,29 +407,49 @@ function printSection(print, reload) {
   const showSac = checkbox(print.show_sac);
   const showFooter = checkbox(print.show_footer);
   const duplicate = checkbox(print.mark_duplicate);
+  const silent = checkbox(print.silent_print);
+  const billPrinter = printerSelect(printers, print.bill_printer, "Choose a printer");
+  const kotPrinter = printerSelect(printers, print.kot_printer, "Same as bill printer");
+  const fields = {
+    width,
+    font,
+    margin,
+    billCopies,
+    kotCopies,
+    showCustomer,
+    showSac,
+    showFooter,
+    duplicate,
+    silent,
+    billPrinter,
+    kotPrinter,
+  };
+
+  const testPrint = async (kind) => {
+    const settings = currentPrintSettings(print, fields);
+    if (!settings.silent_print) {
+      toast("Turn on silent printing and save the printer first", "error");
+      return;
+    }
+    const saved = await attempt(() => api.savePrintSettings(settings));
+    if (saved === undefined) return;
+    const printed = await attempt(() => printTestTicket(settings, kind));
+    if (printed !== undefined) toast(kind === "kot" ? "Test KOT sent" : "Test bill sent");
+  };
 
   return section(
     "Printing",
     el(
       "p",
       { class: "muted" },
-      "Bills and KOTs print through Windows printing. Pick the printer in the print dialog; set the same paper size in the printer's driver.",
+      "Silent printing sends the bill or KOT straight to the printer chosen here, with no Windows print dialog. Leave silent printing off to keep choosing the printer in the dialog. Set the same paper size in the printer driver.",
     ),
+    printers.length === 0
+      ? el("p", { class: "muted" }, "No printers were found on this computer.")
+      : null,
     form(
       async () => {
-        const done = await attempt(() =>
-          api.savePrintSettings({
-            paper_width_mm: Number(width.value),
-            font_size_pt: Number(font.value),
-            margin_mm: Number(margin.value),
-            show_customer: showCustomer.checked,
-            show_sac: showSac.checked,
-            show_footer: showFooter.checked,
-            mark_duplicate: duplicate.checked,
-            bill_copies: Number(billCopies.value),
-            kot_copies: Number(kotCopies.value),
-          }),
-        );
+        const done = await attempt(() => api.savePrintSettings(currentPrintSettings(print, fields)));
         if (done !== undefined) await reload("Print settings saved");
       },
       field("Paper", preset),
@@ -405,6 +462,15 @@ function printSection(print, reload) {
       toggle(showSac, "Print SAC code"),
       toggle(showFooter, "Print footer text"),
       toggle(duplicate, "Mark reprints as DUPLICATE"),
+      toggle(silent, "Print without the Windows dialog"),
+      field("Bill printer", billPrinter),
+      field("KOT printer", kotPrinter, "Leave this as the bill printer when the kitchen uses the same printer."),
+      el(
+        "div",
+        { class: "inline-form" },
+        el("button", { type: "button", onclick: () => testPrint("bill") }, "Test bill printer"),
+        el("button", { type: "button", onclick: () => testPrint("kot") }, "Test KOT printer"),
+      ),
       saveButton("Save print settings"),
     ),
   );

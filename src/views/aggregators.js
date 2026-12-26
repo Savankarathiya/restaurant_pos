@@ -265,7 +265,7 @@ function orderCard(order, reload) {
               class: "primary",
               onclick: async () => {
                 const kot = await attempt(() => api.acceptAggregatorOrder(order.id));
-                if (kot) await printKot(kot);
+                if (kot) await attempt(() => printKot(kot));
                 if (kot !== undefined) {
                   toast("Order accepted");
                   reload();
