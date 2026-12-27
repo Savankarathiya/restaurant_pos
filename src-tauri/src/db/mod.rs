@@ -9,6 +9,8 @@ mod printing;
 mod profile;
 mod schema;
 mod settings;
+mod staff;
+mod stations;
 
 pub use aggregator::*;
 pub use billing::*;
@@ -20,6 +22,8 @@ pub use payments::*;
 pub use printing::*;
 pub use profile::*;
 pub use settings::*;
+pub use staff::*;
+pub use stations::*;
 
 use crate::gst::{GstError, GstPriceMode, GstRegistration};
 use crate::time;

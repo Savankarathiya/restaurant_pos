@@ -1,6 +1,7 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
-import { formatPaise, formatPercent, parsePercent, parseRupees } from "../money.js";
-import { printKot, printSavedBill } from "../print.js";
+import { formatPaise, formatPercent, paiseToInput, parsePercent, parseRupees } from "../money.js";
+import { printKot, printPrebill, printSavedBill } from "../print.js";
 import { attempt, el, fill, formatTime, sessionLabel, toast } from "../ui.js";
 
 export async function renderSession(app, sessionId) {
@@ -23,6 +24,8 @@ export async function renderSession(app, sessionId) {
     cancelling: false,
     cancelReason: "",
     busy: false,
+    pickMode: null,
+    picks: {},
   };
   const ops = app.settings?.operations ?? {
     kot_enabled: true,
@@ -50,7 +53,21 @@ export async function renderSession(app, sessionId) {
     return app.show(app.current);
   }
 
-  const title = sessionLabel(state.session.kind, state.session.table_name, state.session.id);
+  // Reuse the figures that were printed for the customer.
+  const printed = state.session.prebill;
+  if (printed) {
+    state.discountKind = printed.discount.kind;
+    if (printed.discount.kind === "fixed") state.discountText = paiseToInput(printed.discount.value);
+    if (printed.discount.kind === "percent_bps")
+      state.discountText = formatPercent(printed.discount.value).replace("%", "");
+    if (printed.adjustments_paise) state.adjustmentsText = paiseToInput(printed.adjustments_paise);
+    for (const key of Object.keys(state.customer)) state.customer[key] = printed.customer?.[key] ?? "";
+  }
+
+  const splitBill = Boolean(state.session.split_from_session_id);
+  const title = splitBill
+    ? `${sessionLabel(state.session.kind, state.session.table_name, state.session.id)} · split bill`
+    : sessionLabel(state.session.kind, state.session.table_name, state.session.id);
   const menuColumn = el("section", { class: "menu-picker" });
   const orderColumn = el("section", { class: "order" });
 
@@ -61,7 +78,7 @@ export async function renderSession(app, sessionId) {
       el("button", { class: "ghost", onclick: () => app.show(app.current) }, "← Back"),
       el("h2", {}, title),
       el("span", { class: "muted" }, `Opened ${formatTime(state.session.opened_at)}`),
-      state.session.kind === "dine_in" ? tableActions() : null,
+      state.session.kind === "dine_in" && !splitBill && access.has("floor") ? tableActions() : null,
     ),
     el("div", { class: "session-grid" }, menuColumn, orderColumn),
   );
@@ -129,6 +146,18 @@ export async function renderSession(app, sessionId) {
         },
         "Merge with…",
       ),
+      el(
+        "button",
+        {
+          type: "button",
+          onclick: () => {
+            state.pickMode = "move";
+            state.picks = {};
+            renderOrder();
+          },
+        },
+        "Move items…",
+      ),
     );
     return box;
   }
@@ -148,7 +177,7 @@ export async function renderSession(app, sessionId) {
   }
 
   async function addItem(itemId) {
-    if (state.busy) return;
+    if (state.busy || splitBill) return;
     state.busy = true;
     await attempt(() => api.addItemToSession(sessionId, itemId, 1));
     state.busy = false;
@@ -156,6 +185,16 @@ export async function renderSession(app, sessionId) {
   }
 
   function renderMenu() {
+    if (splitBill) {
+      menuColumn.replaceChildren(
+        el(
+          "p",
+          { class: "muted" },
+          "Items on a split bill cannot be changed here. Return them to the table to edit the order.",
+        ),
+      );
+      return;
+    }
     const search = el("input", {
       type: "search",
       placeholder: "Search menu…",
@@ -269,51 +308,57 @@ export async function renderSession(app, sessionId) {
                   el(
                     "td",
                     { class: "num qty" },
-                    el(
-                      "button",
-                      {
-                        class: "small",
-                        title: "One less",
-                        onclick: async () => {
-                          if (line.quantity <= 1) await attempt(() => api.removeLine(line.id));
-                          else await attempt(() => api.setLineQuantity(line.id, line.quantity - 1));
-                          await reload();
-                        },
-                      },
-                      "−",
-                    ),
-                    el("span", {}, line.quantity),
-                    el(
-                      "button",
-                      {
-                        class: "small",
-                        title: "One more",
-                        onclick: async () => {
-                          await attempt(() => api.setLineQuantity(line.id, line.quantity + 1));
-                          await reload();
-                        },
-                      },
-                      "+",
-                    ),
+                    splitBill
+                      ? el("span", {}, line.quantity)
+                      : [
+                          el(
+                            "button",
+                            {
+                              class: "small",
+                              title: "One less",
+                              onclick: async () => {
+                                if (line.quantity <= 1) await attempt(() => api.removeLine(line.id));
+                                else await attempt(() => api.setLineQuantity(line.id, line.quantity - 1));
+                                await reload();
+                              },
+                            },
+                            "−",
+                          ),
+                          el("span", {}, line.quantity),
+                          el(
+                            "button",
+                            {
+                              class: "small",
+                              title: "One more",
+                              onclick: async () => {
+                                await attempt(() => api.setLineQuantity(line.id, line.quantity + 1));
+                                await reload();
+                              },
+                            },
+                            "+",
+                          ),
+                        ],
                   ),
                   el("td", { class: "num" }, formatPaise(line.unit_price_paise)),
                   el("td", { class: "num" }, formatPaise(line.line_total_paise)),
-                  el(
-                    "td",
-                    {},
-                    el(
-                      "button",
-                      {
-                        class: "small danger-text",
-                        title: "Remove",
-                        onclick: async () => {
-                          await attempt(() => api.removeLine(line.id));
-                          await reload();
-                        },
-                      },
-                      "✕",
-                    ),
-                  ),
+                  splitBill
+                    ? null
+                    : el(
+                        "td",
+                        {},
+                        el(
+                          "button",
+                          {
+                            class: "small danger-text",
+                            title: "Remove",
+                            onclick: async () => {
+                              await attempt(() => api.removeLine(line.id));
+                              await reload();
+                            },
+                          },
+                          "✕",
+                        ),
+                      ),
                 ),
               ),
             ),
@@ -329,9 +374,146 @@ export async function renderSession(app, sessionId) {
         el("span", {}, "Items subtotal"),
         el("strong", {}, formatPaise(session.items_subtotal_paise)),
       ),
-      ops.kot_enabled ? kotBox() : null,
-      lines.length > 0 ? await billingBox() : null,
-      cancelBox(),
+      ops.kot_enabled && !splitBill ? kotBox() : null,
+      !splitBill && lines.length > 0
+        ? el(
+            "button",
+            {
+              type: "button",
+              onclick: () => {
+                state.pickMode = "split";
+                state.picks = {};
+                renderOrder();
+              },
+            },
+            "Split bill…",
+          )
+        : null,
+      state.pickMode ? pickBox() : null,
+      lines.length > 0 && !state.pickMode ? await billingBox() : null,
+      splitBill
+        ? el(
+            "button",
+            {
+              class: "ghost",
+              onclick: async () => {
+                const done = await attempt(() => api.cancelSession(sessionId, null));
+                if (done !== undefined) {
+                  toast("Items returned to the table");
+                  app.openSession(state.session.split_from_session_id);
+                }
+              },
+            },
+            "Return items to the table",
+          )
+        : cancelBox(),
+    );
+  }
+
+  function chosenPicks() {
+    return state.session.lines
+      .map((line) => ({ line_id: line.id, quantity: Number(state.picks[line.id] || 0) }))
+      .filter((pick) => pick.quantity > 0);
+  }
+
+  function pickBox() {
+    const moving = state.pickMode === "move";
+    return el(
+      "div",
+      { class: "cancel-box" },
+      el("strong", {}, moving ? "Move items to another table" : "Bill some items separately"),
+      el(
+        "p",
+        { class: "muted" },
+        moving
+          ? "Choose how many of each item to move. A free table gets a new order."
+          : "Choose the items for this bill. At least one item stays on the table.",
+      ),
+      state.session.lines.map((line) =>
+        el(
+          "label",
+          { class: "inline-form" },
+          el("span", {}, `${line.item_name} (${line.quantity})`),
+          el("input", {
+            type: "number",
+            min: "0",
+            max: String(line.quantity),
+            value: String(state.picks[line.id] || 0),
+            oninput: (e) => {
+              state.picks[line.id] = e.target.value;
+            },
+          }),
+        ),
+      ),
+      el(
+        "div",
+        { class: "inline-form" },
+        el(
+          "button",
+          {
+            class: "primary",
+            onclick: async () => {
+              const picks = chosenPicks();
+              if (picks.length === 0) {
+                toast("Choose at least one item", "error");
+                return;
+              }
+              if (moving) {
+                const tables = await attempt(() => api.listTables());
+                if (!tables) return;
+                const choices = tables.filter(
+                  (table) =>
+                    table.id !== state.session.table_id &&
+                    (table.status === "free" || table.status === "occupied"),
+                );
+                if (choices.length === 0) {
+                  toast("No table available to move items to", "error");
+                  return;
+                }
+                orderColumn.querySelector("select[data-move-items]")?.remove();
+                const select = el(
+                  "select",
+                  { "data-move-items": "1" },
+                  el("option", { value: "" }, "Move to…"),
+                  choices.map((table) => el("option", { value: String(table.id) }, table.name)),
+                );
+                select.addEventListener("change", async () => {
+                  if (!select.value) return;
+                  const result = await attempt(() =>
+                    api.moveOrderLines(sessionId, Number(select.value), picks),
+                  );
+                  if (!result) return;
+                  const [dest, notes] = result;
+                  for (const note of notes) await attempt(() => printKot(note));
+                  toast("Items moved");
+                  const source = await attempt(() => api.getSession(sessionId));
+                  if (source?.status === "open") renderSession(app, sessionId);
+                  else app.openSession(dest);
+                });
+                orderColumn.append(select);
+                select.scrollIntoView({ block: "nearest" });
+                select.focus();
+              } else {
+                const child = await attempt(() => api.splitBill(sessionId, picks));
+                if (child) app.openSession(child);
+              }
+            },
+          },
+          moving ? "Choose table" : "Bill these items",
+        ),
+        el(
+          "button",
+          {
+            class: "ghost",
+            onclick: () => {
+              state.pickMode = null;
+              state.picks = {};
+              renderOrder();
+            },
+          },
+          "Cancel",
+        ),
+      ),
     );
   }
 
@@ -563,6 +745,8 @@ export async function renderSession(app, sessionId) {
       inputError ? el("p", { class: "error" }, inputError) : null,
       previewError ? previewErrorBlock(previewError) : null,
       totals ? totalsTable(totals) : null,
+      totals ? customerBox() : null,
+      totals && access.has("printing") ? prebillBox(discount, adjustments, totals) : null,
       totals && !paymentRows
         ? el(
             "div",
@@ -632,35 +816,89 @@ export async function renderSession(app, sessionId) {
       paymentError && (state.tenderedText || paymentRows || !state.methods.length)
         ? el("p", { class: "error" }, paymentError)
         : null,
-      totals ? customerBox() : null,
       el(
         "div",
         { class: "finalize-actions" },
-        el(
-          "button",
-          {
-            class: "primary wide",
-            disabled: !canFinalize,
-            onclick: () => finalize(discount, adjustments, true),
-          },
-          totals ? `Finalize & print · ${formatPaise(totals.grand_total)}` : "Finalize & print",
-        ),
-        el(
-          "button",
-          {
-            disabled: !canFinalize,
-            onclick: () => finalize(discount, adjustments, false),
-          },
-          "Finalize only",
-        ),
+        access.has("printing")
+          ? [
+              el(
+                "button",
+                {
+                  class: "primary wide",
+                  disabled: !canFinalize,
+                  onclick: () => finalize(discount, adjustments, true),
+                },
+                totals ? `Finalize & print · ${formatPaise(totals.grand_total)}` : "Finalize & print",
+              ),
+              el(
+                "button",
+                {
+                  disabled: !canFinalize,
+                  onclick: () => finalize(discount, adjustments, false),
+                },
+                "Finalize only",
+              ),
+            ]
+          : el(
+              "button",
+              {
+                class: "primary wide",
+                disabled: !canFinalize,
+                onclick: () => finalize(discount, adjustments, false),
+              },
+              totals ? `Finalize · ${formatPaise(totals.grand_total)}` : "Finalize",
+            ),
       ),
     );
     return box;
   }
 
+  function prebillBox(discount, adjustments, totals) {
+    const prebill = state.session.prebill;
+    const changed = prebill && prebill.grand_total_paise !== totals.grand_total;
+    const label = prebill
+      ? "Print bill again"
+      : state.session.kind === "dine_in"
+        ? "Print bill for table"
+        : "Print bill";
+    return el(
+      "div",
+      { class: "prebill" },
+      el(
+        "button",
+        {
+          type: "button",
+          disabled: state.busy,
+          onclick: async () => {
+            if (state.busy) return;
+            state.busy = true;
+            const doc = await attempt(() => printPrebill(sessionId, discount, adjustments, customerValue()));
+            state.busy = false;
+            if (doc) toast("Bill printed. Finalize the order when the customer pays.");
+            await reload();
+          },
+        },
+        label,
+      ),
+      changed
+        ? el(
+            "small",
+            { class: "warn" },
+            `The printed bill was ${formatPaise(prebill.grand_total_paise)}. Print it again to show the new total.`,
+          )
+        : el(
+            "small",
+            { class: "muted" },
+            prebill
+              ? `Printed ${formatTime(prebill.printed_at)} · waiting for payment`
+              : "Print now and take payment later.",
+          ),
+    );
+  }
+
   function previewErrorBlock(message) {
     const block = el("div", { class: "error" }, message);
-    if (/GST price mode|Settings/i.test(message)) {
+    if (/GST price mode|Settings/i.test(message) && access.manages()) {
       block.append(
         " ",
         el("button", { class: "link", onclick: () => app.show("settings") }, "Open Settings"),
@@ -784,7 +1022,7 @@ export async function renderSession(app, sessionId) {
             renderOrder();
           },
         },
-        "Cancel order",
+        splitBill ? "Return items" : "Cancel order",
       );
     }
     const reasonInput = el("input", {

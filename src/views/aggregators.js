@@ -1,7 +1,9 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
+import { checkbox, field, form, saveButton, section, textInput, toggle } from "../forms.js";
 import { formatPaise, parseRupees, paiseToInput } from "../money.js";
-import { printKot } from "../print.js";
-import { attempt, el, formatTime, toast } from "../ui.js";
+import { printAggregatorSlip, printKot } from "../print.js";
+import { attempt, el, fill, formatTime, toast } from "../ui.js";
 
 const NEXT_LABEL = {
   accepted: "Start preparing",
@@ -25,36 +27,135 @@ function rupeesField(value = "") {
 }
 
 export async function renderAggregators(app) {
+  const manager = access.can("manager");
   const loaded = await attempt(() =>
     Promise.all([
       api.listAggregatorChannels(false),
       api.listAggregatorOrders(false),
-      api.aggregatorLinkStatus(),
-      api.listMenuMappings(),
-      api.listMenuItems(false),
+      manager ? api.aggregatorLinkStatus() : null,
+      manager ? api.listMenuMappings() : [],
+      manager ? api.listMenuItems(false) : [],
+      api.listAggregatorConnections(),
     ]),
   );
   if (!loaded) return;
-  const [channels, orders, link, mappings, menu] = loaded;
+  const [channels, orders, link, mappings, menu, connections] = loaded;
   const enabled = channels.filter((channel) => channel.enabled);
 
   const reload = () => renderAggregators(app);
+  const list = el("div", {});
+  const drawOrders = (items) =>
+    fill(
+      list,
+      items.length === 0
+        ? el("p", { class: "muted" }, "No open aggregator orders.")
+        : el("div", { class: "aggregator-orders" }, items.map((order) => orderCard(app, order, reload))),
+    );
+  drawOrders(orders);
+  app.onAggregatorOrders = async () => {
+    if (!list.isConnected) return;
+    const fresh = await attempt(() => api.listAggregatorOrders(false));
+    if (fresh && list.isConnected) drawOrders(fresh);
+  };
 
-  app.panel.replaceChildren(
+  fill(
+    app.panel,
     el("div", { class: "view-header" }, el("h2", {}, "Aggregators")),
     el(
       "p",
       { class: "muted" },
-      "Enter Swiggy and Zomato orders here, or from a phone or tablet on the restaurant Wi-Fi. A live pull from Swiggy or Zomato needs partner access, which is not connected yet. The sale is recorded when the order is marked delivered, with no restaurant GST.",
+      "Enter delivery orders here or from a phone or tablet on the restaurant Wi-Fi, or connect a live order feed. The sale is recorded when the order is marked delivered, with no restaurant GST.",
     ),
-    linkCard(link, reload),
+    manager ? linkCard(link, reload) : null,
     newOrderCard(enabled, reload),
     el("h3", {}, "Open orders"),
-    orders.length === 0
-      ? el("p", { class: "muted" }, "No open aggregator orders.")
-      : el("div", { class: "aggregator-orders" }, orders.map((order) => orderCard(order, reload))),
-    mappingCard(channels, mappings, menu, reload),
-    channelCard(channels, reload),
+    list,
+    feedCard(connections, manager, reload),
+    manager ? mappingCard(channels, mappings, menu, reload) : null,
+    manager ? channelCard(channels, reload) : null,
+  );
+}
+
+function feedCard(connections, manager, reload) {
+  const shown = manager ? connections : connections.filter((c) => c.url);
+  if (!shown.length) return null;
+  const check = (c) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: "small",
+        onclick: async (e) => {
+          e.target.disabled = true;
+          const result = await attempt(() => api.checkAggregatorFeed(c.channel));
+          if (result?.errors.length) toast(result.errors.join("; "), "error");
+          else if (result) toast(`${result.added} new ${c.channel_label} order(s)`);
+          reload();
+        },
+      },
+      "Check now",
+    );
+  const state = (c) =>
+    c.last_error
+      ? el("p", { class: "error" }, `${formatTime(c.last_checked_at)}: ${c.last_error}`)
+      : c.last_checked_at
+        ? el("p", { class: "muted" }, `Last checked ${formatTime(c.last_checked_at)}`)
+        : null;
+
+  return section(
+    "Live order feeds",
+    el(
+      "p",
+      { class: "muted" },
+      "The POS checks each feed on its own when this computer has internet. Swiggy and Zomato need partner access; connect them through a feed from your partner integration.",
+    ),
+    shown.map((c) => {
+      if (!manager) {
+        return el(
+          "div",
+          { class: "staff-row" },
+          el("div", { class: "inline-form" }, el("strong", {}, c.channel_label), el("span", { class: "muted" }, c.enabled ? "On" : "Off"), check(c)),
+          state(c),
+        );
+      }
+      const url = textInput(c.url, { placeholder: "https://" });
+      const key = el("input", {
+        type: "password",
+        autocomplete: "off",
+        placeholder: c.has_api_key ? "Saved. Type to replace" : "Optional",
+      });
+      const every = el("input", { type: "number", min: 10, max: 3600, value: c.interval_seconds });
+      const on = checkbox(c.enabled);
+      const save = async (apiKey) => {
+        const done = await attempt(() =>
+          api.saveAggregatorConnection(c.channel, url.value, on.checked, Number(every.value), apiKey),
+        );
+        if (done !== undefined) {
+          toast(`${c.channel_label} feed saved`);
+          reload();
+        }
+      };
+      return el(
+        "details",
+        { class: "staff-row", open: c.enabled || Boolean(c.last_error) },
+        el("summary", {}, `${c.channel_label} · ${c.enabled ? "on" : "off"}`),
+        state(c),
+        form(
+          () => save(key.value ? key.value : null),
+          field("Feed address", url),
+          field("API key", key, "Kept in Windows Credential Manager on this computer"),
+          field("Check every (seconds)", every),
+          toggle(on, "Check automatically"),
+          el(
+            "div",
+            { class: "inline-form" },
+            saveButton("Save feed"),
+            c.url ? check(c) : null,
+            c.has_api_key ? el("button", { type: "button", class: "small", onclick: () => save("") }, "Remove API key") : null,
+          ),
+        ),
+      );
+    }),
   );
 }
 
@@ -203,7 +304,8 @@ function newOrderCard(channels, reload) {
   );
 }
 
-function orderCard(order, reload) {
+function orderCard(app, order, reload) {
+  const printing = access.has("printing");
   const food = rupeesField(paiseToInput(order.food_value_paise));
   const reason = el("input", { type: "text", placeholder: "Cancel reason" });
   const closed = order.status === "delivered" || order.status === "cancelled";
@@ -267,12 +369,15 @@ function orderCard(order, reload) {
                 const kot = await attempt(() => api.acceptAggregatorOrder(order.id));
                 if (kot) await attempt(() => printKot(kot));
                 if (kot !== undefined) {
+                  if (printing && app.settings?.print.aggregator_print_on_accept) {
+                    await attempt(() => printAggregatorSlip(order.id));
+                  }
                   toast("Order accepted");
                   reload();
                 }
               },
             },
-            "Accept and send KOT",
+            app.settings?.operations.kot_enabled ? "Accept and send KOT" : "Accept",
           )
         : null,
       NEXT_LABEL[order.status]
@@ -289,6 +394,21 @@ function orderCard(order, reload) {
               },
             },
             NEXT_LABEL[order.status],
+          )
+        : null,
+      printing
+        ? el(
+            "button",
+            {
+              onclick: async () => {
+                const sent = await attempt(async () => {
+                  await printAggregatorSlip(order.id);
+                  return true;
+                });
+                if (sent) toast("Order slip sent");
+              },
+            },
+            "Print slip",
           )
         : null,
       closed

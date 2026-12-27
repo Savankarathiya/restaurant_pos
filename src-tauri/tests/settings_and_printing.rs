@@ -516,13 +516,15 @@ fn reprints_are_marked_duplicate_and_counted() {
 }
 
 #[test]
-fn aggregator_bills_are_not_printed_here() {
+fn aggregator_bills_print_as_order_slips() {
     let conn = shop();
     let session = db::open_session(&conn, SessionKind::Aggregator, None, NOW).unwrap();
     let bill = db::finalize_aggregator_sale(&conn, session, 30_000, NOW).unwrap();
-    assert!(is_invalid(db::print_bill(&conn, bill.id, NOW)));
-    let prints: i64 = conn.query_row("SELECT COUNT(*) FROM bill_prints", [], |r| r.get(0)).unwrap();
-    assert_eq!(prints, 0);
+    let doc = db::print_bill(&conn, bill.id, NOW).unwrap();
+    assert_eq!(doc.title, "AGGREGATOR ORDER");
+    assert_eq!(doc.declaration.as_deref(), Some(db::AGGREGATOR_DECLARATION));
+    assert_eq!(doc.sac_code, None);
+    assert_eq!(doc.place_of_supply, None);
 }
 
 // ---------------------------------------------------------------------- KOT

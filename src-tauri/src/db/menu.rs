@@ -7,6 +7,7 @@ pub struct MenuCategory {
     pub id: i64,
     pub name: String,
     pub sort_order: i64,
+    pub kitchen_station_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -51,12 +52,15 @@ pub fn rename_menu_category(conn: &Connection, category_id: i64, name: &str) -> 
 
 pub fn list_menu_categories(conn: &Connection) -> Result<Vec<MenuCategory>> {
     let mut stmt =
-        conn.prepare("SELECT id, name, sort_order FROM menu_categories ORDER BY sort_order, name")?;
+        conn.prepare(
+            "SELECT id, name, sort_order, kitchen_station_id FROM menu_categories ORDER BY sort_order, name",
+        )?;
     let rows = stmt.query_map([], |row| {
         Ok(MenuCategory {
             id: row.get(0)?,
             name: row.get(1)?,
             sort_order: row.get(2)?,
+            kitchen_station_id: row.get(3)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

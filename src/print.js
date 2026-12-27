@@ -1,3 +1,4 @@
+import { access } from "./access.js";
 import { api } from "./api.js";
 import { formatPaise, formatPercent } from "./money.js";
 import { el, formatTime, sessionLabel } from "./ui.js";
@@ -26,15 +27,16 @@ function nextFrame() {
 }
 
 /** Sends the documents to the printer, one page break between copies. */
-async function sendToPrinter(settings, copies, kind) {
+async function sendToPrinter(settings, copies, printer) {
   const root = document.getElementById("print-root");
   applyPageSettings(settings);
   root.replaceChildren(...copies);
   document.body.classList.add("printing");
   try {
+    await Promise.all([...root.querySelectorAll("img")].map((img) => img.decode().catch(() => {})));
     await nextFrame();
     if (settings.silent_print) {
-      await api.printSilent(printerFor(settings, kind), settings.paper_width_mm);
+      await api.printSilent(printer, settings.paper_width_mm);
     } else {
       window.print();
     }
@@ -42,6 +44,32 @@ async function sendToPrinter(settings, copies, kind) {
     document.body.classList.remove("printing");
     root.replaceChildren();
   }
+}
+
+const logoImage = (logo) =>
+  logo ? el("img", { class: "print-logo", src: `data:image/png;base64,${logo}`, alt: "" }) : null;
+
+function qrImage(qr) {
+  const ns = "http://www.w3.org/2000/svg";
+  const quiet = 2;
+  const side = qr.size + quiet * 2;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${side} ${side}`);
+  svg.setAttribute("class", "print-qr");
+  svg.setAttribute("shape-rendering", "crispEdges");
+  const back = document.createElementNS(ns, "rect");
+  back.setAttribute("width", side);
+  back.setAttribute("height", side);
+  back.setAttribute("fill", "#fff");
+  let d = "";
+  qr.modules.forEach((dark, i) => {
+    if (dark) d += `M${(i % qr.size) + quiet} ${Math.floor(i / qr.size) + quiet}h1v1h-1z`;
+  });
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000");
+  svg.append(back, path);
+  return svg;
 }
 
 const row = (label, value, cls) =>
@@ -72,6 +100,7 @@ function invoiceCopy(doc) {
   return el(
     "article",
     { class: "print-doc" },
+    logoImage(doc.logo),
     shop.header_text ? el("p", { class: "center small" }, shop.header_text) : null,
     el("h1", { class: "center" }, shop.trade_name || shop.legal_name),
     legalLine ? el("p", { class: "center small" }, legalLine) : null,
@@ -86,11 +115,12 @@ function invoiceCopy(doc) {
     el(
       "table",
       { class: "meta" },
-      row("Bill no.", bill.bill_number),
+      doc.prebill ? null : row("Bill no.", bill.bill_number),
       row("Date", formatTime(bill.finalized_at)),
-      row("Order", sessionLabel(doc.kind, doc.table_name, bill.session_id)),
+      row("Order", doc.aggregator || sessionLabel(doc.kind, doc.table_name, bill.session_id)),
       doc.place_of_supply ? row("Place of supply", doc.place_of_supply) : null,
       doc.sac_code ? row("SAC", doc.sac_code) : null,
+      doc.staff_name ? row("Cashier", doc.staff_name) : null,
     ),
     customer
       ? el(
@@ -139,7 +169,7 @@ function invoiceCopy(doc) {
     bill.totals.tax_mode === "tax_inclusive"
       ? el("p", { class: "small" }, "Prices are inclusive of GST.")
       : null,
-    el(
+    doc.prebill ? null : el(
       "table",
       { class: "meta" },
       ...(bill.payments?.length > 1
@@ -154,17 +184,27 @@ function invoiceCopy(doc) {
             bill.change_paise !== null ? row("Change", formatPaise(bill.change_paise)) : null,
           ]),
     ),
+    doc.upi_qr
+      ? el(
+          "div",
+          { class: "upi" },
+          el("hr"),
+          el("p", { class: "center strong" }, `Scan to pay ${formatPaise(doc.upi_qr.amount_paise)} by UPI`),
+          qrImage(doc.upi_qr),
+          el("p", { class: "center small" }, doc.upi_qr.upi_id),
+        )
+      : null,
     doc.footer_text ? el("p", { class: "center small pre footer" }, doc.footer_text) : null,
   );
 }
 
 /** Prints an invoice. A first print uses the configured copies; reprints print one. */
 export function printInvoice(doc) {
-  const copies = doc.print_number === 1 ? doc.settings.bill_copies : 1;
+  const copies = doc.print_number === 1 && !doc.prebill ? doc.settings.bill_copies : 1;
   return sendToPrinter(
     doc.settings,
     Array.from({ length: copies }, () => invoiceCopy(doc)),
-    "bill",
+    printerFor(doc.settings, "bill"),
   );
 }
 
@@ -174,32 +214,55 @@ export function printInvoice(doc) {
  */
 export async function printSavedBill(billId) {
   const doc = await api.previewBillPrint(billId);
+  if (doc.settings.escpos) {
+    await api.printEscpos({ kind: "bill", bill_id: billId });
+    return doc;
+  }
   await printInvoice(doc);
   await api.recordBillPrint(billId);
   return doc;
 }
 
-function kotCopy(doc, reprint) {
+/** Prints the bill for an open order before payment is taken. */
+export async function printPrebill(sessionId, discount, adjustmentsPaise, customer) {
+  const doc = await api.previewPrebill(sessionId, discount, adjustmentsPaise, customer);
+  if (doc.settings.escpos) {
+    await api.printEscpos({
+      kind: "prebill",
+      session_id: sessionId,
+      discount,
+      adjustments_paise: adjustmentsPaise,
+      customer,
+    });
+    return doc;
+  }
+  await printInvoice(doc);
+  await api.recordPrebill(sessionId, discount, adjustmentsPaise, customer);
+  return doc;
+}
+
+function kotCopy(doc, route, reprint) {
   const { kot } = doc;
   return el(
     "article",
     { class: "print-doc kot" },
     doc.shop_name ? el("p", { class: "center small" }, doc.shop_name) : null,
     el("h2", { class: "center" }, `KOT #${kot.kot_number}`),
+    route.station_name ? el("p", { class: "center strong" }, route.station_name.toUpperCase()) : null,
     reprint ? el("p", { class: "center strong" }, "REPRINT") : null,
     el(
       "table",
       { class: "meta" },
-      row("Order", sessionLabel(kot.kind, kot.table_name, kot.session_id)),
+      row("Order", doc.aggregator || sessionLabel(kot.kind, kot.table_name, kot.session_id)),
       row("Time", formatTime(kot.printed_at)),
     ),
     kot.note ? el("p", { class: "center strong" }, kot.note) : null,
     el("hr"),
-    kot.lines.length
+    route.lines.length
       ? el(
       "table",
       { class: "items kot-lines" },
-      kot.lines.map((line) =>
+      route.lines.map((line) =>
         el(
           "tr",
           { class: line.quantity_delta < 0 ? "cancelled" : null },
@@ -212,18 +275,95 @@ function kotCopy(doc, reprint) {
   );
 }
 
-export function printKot(doc, { reprint = false } = {}) {
+/** Prints one ticket for each kitchen station on the KOT. */
+export async function printKot(doc, { reprint = false } = {}) {
+  if (!access.has("printing")) return;
+  if (doc.settings.escpos) {
+    await api.printEscpos({ kind: "kot", kot_id: doc.kot.id, reprint });
+    return;
+  }
   const copies = reprint ? 1 : doc.settings.kot_copies;
-  return sendToPrinter(
-    doc.settings,
-    Array.from({ length: copies }, () => kotCopy(doc, reprint)),
-    "kot",
+  const routes = doc.routes?.length
+    ? doc.routes
+    : [{ station_name: null, printer: printerFor(doc.settings, "kot"), lines: doc.kot.lines }];
+  // Tickets for the same printer go out together; the dialog shows them all.
+  const byPrinter = new Map();
+  for (const route of routes) {
+    const printer = doc.settings.silent_print ? route.printer : "";
+    const tickets = byPrinter.get(printer) ?? [];
+    for (let i = 0; i < copies; i++) tickets.push(kotCopy(doc, route, reprint));
+    byPrinter.set(printer, tickets);
+  }
+  const errors = [];
+  for (const [printer, tickets] of byPrinter) {
+    try {
+      await sendToPrinter(doc.settings, tickets, printer);
+    } catch (err) {
+      errors.push(printer ? `${printer}: ${err}` : String(err));
+    }
+  }
+  if (errors.length) throw new Error(errors.join("; "));
+}
+
+function slipCopy(slip) {
+  const { shop, order } = slip;
+  return el(
+    "article",
+    { class: "print-doc" },
+    shop
+      ? [
+          logoImage(slip.logo),
+          el("h1", { class: "center" }, shop.trade_name || shop.legal_name),
+          shop.address ? el("p", { class: "center small pre" }, shop.address) : null,
+          shop.phone ? el("p", { class: "center small" }, `Ph: ${shop.phone}`) : null,
+          shop.fssai_number ? el("p", { class: "center small" }, `FSSAI: ${shop.fssai_number}`) : null,
+          el("hr"),
+        ]
+      : null,
+    el("h2", { class: "center" }, `${order.channel_label.toUpperCase()} ORDER`),
+    el(
+      "table",
+      { class: "meta" },
+      row("Order no.", order.external_order_id),
+      row("Received", formatTime(order.received_at)),
+    ),
+    el("hr"),
+    el(
+      "table",
+      { class: "items" },
+      order.lines.map((line) =>
+        el(
+          "tr",
+          {},
+          el("td", {}, line.item_name),
+          el("td", { class: "num" }, line.quantity),
+          el("td", { class: "num" }, formatPaise(line.line_total_paise)),
+        ),
+      ),
+    ),
+    el("hr"),
+    el("table", { class: "totals" }, row("Food value", formatPaise(order.food_value_paise), "grand")),
+    el("p", { class: "center small" }, "Order slip for an aggregator sale. GST is paid by the e-commerce operator."),
+  );
+}
+
+export async function printAggregatorSlip(orderId) {
+  const slip = await api.aggregatorSlip(orderId);
+  if (slip.settings.escpos) {
+    await api.printEscpos({ kind: "aggregator", order_id: orderId });
+    return;
+  }
+  await sendToPrinter(
+    slip.settings,
+    Array.from({ length: slip.settings.bill_copies }, () => slipCopy(slip)),
+    printerFor(slip.settings, "bill"),
   );
 }
 
 /** Prints a short sample so the chosen printer can be checked from Settings. */
-export function printTestTicket(settings, kind) {
-  const title = kind === "kot" ? "KOT printer test" : "Bill printer test";
+export function printTestTicket(settings, kind, printer = printerFor(settings, kind), title = null) {
+  title ??= kind === "kot" ? "KOT printer test" : "Bill printer test";
+  if (settings.escpos) return api.printEscposTest(settings, printer, title);
   const ticket = el(
     "article",
     { class: "print-doc" },
@@ -231,5 +371,5 @@ export function printTestTicket(settings, kind) {
     el("p", { class: "center" }, "Restaurent POS"),
     el("p", { class: "center small" }, "If you can read this, the printer is ready."),
   );
-  return sendToPrinter(settings, [ticket], kind);
+  return sendToPrinter(settings, [ticket], printer);
 }

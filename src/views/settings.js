@@ -1,9 +1,12 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
 import { checkbox, field, form, saveButton, section, textInput, toggle } from "../forms.js";
 import { formatPercent, parsePercent } from "../money.js";
 import { attempt, el, fill, toast } from "../ui.js";
 import { printTestTicket } from "../print.js";
 import { backupSection } from "./backup.js";
+import { staffSection } from "./staff.js";
+import { subscriptionSection } from "./subscription.js";
 
 const PAPER_PRESETS = [
   { value: "58", label: "58 mm thermal" },
@@ -13,6 +16,8 @@ const PAPER_PRESETS = [
 ];
 
 export async function renderSettings(app) {
+  const owner = access.can("owner");
+  const printing = access.has("printing");
   const loaded = await attempt(() =>
     Promise.all([
       api.getSettings(),
@@ -20,11 +25,14 @@ export async function renderSettings(app) {
       api.listStates(),
       api.listPaymentMethods(false),
       api.dbStatus(),
-      api.listPrinters(),
+      printing ? api.listPrinters() : [],
+      printing ? api.getLogo() : "",
+      printing ? api.listKitchenStations() : [],
+      owner && access.has("staff") ? api.listStaff() : null,
     ]),
   );
   if (!loaded) return;
-  const [settings, profile, states, methods, status, printers] = loaded;
+  const [settings, profile, states, methods, status, printers, logo, stations, staff] = loaded;
 
   const reload = async (message) => {
     toast(message);
@@ -42,12 +50,16 @@ export async function renderSettings(app) {
     el(
       "div",
       { class: "settings-grid" },
-      profileSection(profile, states, settings.gst.gst_registration_type, reload),
-      gstSection(settings.gst, reload),
-      numberingSection(settings.numbering, reload),
-      paymentsSection(methods, reload),
+      owner ? profileSection(profile, states, settings.gst.gst_registration_type, reload) : null,
+      owner ? gstSection(settings.gst, reload) : null,
+      owner ? numberingSection(settings.numbering, reload) : null,
+      owner ? paymentsSection(methods, reload) : null,
       operationsSection(settings.operations, reload),
-      printSection(settings.print, printers, reload),
+      printing ? printSection(settings.print, printers, reload) : null,
+      printing ? logoSection(logo, reload) : null,
+      printing ? stationsSection(stations, printers, settings.print, reload) : null,
+      staff ? staffSection(app, staff, reload) : null,
+      owner ? subscriptionSection(app) : null,
       backupSection(app),
       databaseStatus(status),
     ),
@@ -333,10 +345,10 @@ function operationsSection(ops, reload) {
         );
         if (done !== undefined) await reload("Order options saved");
       },
-      toggle(dineIn, "Dine-in (tables)"),
-      toggle(takeaway, "Takeaway"),
+      access.has("floor") ? toggle(dineIn, "Dine-in (tables)") : null,
+      access.has("floor") ? toggle(takeaway, "Takeaway") : null,
       toggle(reason, "Require a reason to cancel an order with items"),
-      toggle(kot, "Kitchen order tickets (KOT)"),
+      access.has("printing") ? toggle(kot, "Kitchen order tickets (KOT)") : null,
       toggle(split, "Allow paying one bill with more than one method"),
       saveButton("Save order options"),
     ),
@@ -377,6 +389,12 @@ function currentPrintSettings(print, fields) {
     silent_print: fields.silent.checked,
     bill_printer: fields.billPrinter.value,
     kot_printer: fields.kotPrinter.value,
+    escpos: fields.escpos.checked,
+    auto_cut: fields.autoCut.checked,
+    show_logo: fields.showLogo.checked,
+    upi_id: fields.upiId.value.trim(),
+    upi_qr_mode: fields.upiMode.value,
+    aggregator_print_on_accept: fields.aggregatorPrint.checked,
   };
 }
 
@@ -410,7 +428,35 @@ function printSection(print, printers, reload) {
   const silent = checkbox(print.silent_print);
   const billPrinter = printerSelect(printers, print.bill_printer, "Choose a printer");
   const kotPrinter = printerSelect(printers, print.kot_printer, "Same as bill printer");
+  const escpos = checkbox(print.escpos);
+  const autoCut = checkbox(print.auto_cut);
+  const showLogo = checkbox(print.show_logo);
+  const upiId = textInput(print.upi_id, { placeholder: "name@bank" });
+  const upiMode = el(
+    "select",
+    {},
+    [
+      ["upi_only", "On bills paid by UPI"],
+      ["always", "On every bill, for the full total"],
+      ["off", "Never"],
+    ].map(([value, label]) => el("option", { value, selected: print.upi_qr_mode === value }, label)),
+  );
+  const aggregatorPrint = checkbox(print.aggregator_print_on_accept);
+  const cutRow = toggle(autoCut, "Cut the paper after each bill or KOT");
+  const silentRow = toggle(silent, "Print without the Windows dialog");
+  const syncMode = () => {
+    cutRow.hidden = !escpos.checked;
+    silentRow.hidden = escpos.checked;
+  };
+  escpos.addEventListener("change", syncMode);
+  syncMode();
   const fields = {
+    escpos,
+    autoCut,
+    showLogo,
+    upiId,
+    upiMode,
+    aggregatorPrint,
     width,
     font,
     margin,
@@ -427,14 +473,17 @@ function printSection(print, printers, reload) {
 
   const testPrint = async (kind) => {
     const settings = currentPrintSettings(print, fields);
-    if (!settings.silent_print) {
-      toast("Turn on silent printing and save the printer first", "error");
+    if (!settings.silent_print && !settings.escpos) {
+      toast("Turn on silent or thermal printing first", "error");
       return;
     }
     const saved = await attempt(() => api.savePrintSettings(settings));
     if (saved === undefined) return;
-    const printed = await attempt(() => printTestTicket(settings, kind));
-    if (printed !== undefined) toast(kind === "kot" ? "Test KOT sent" : "Test bill sent");
+    const printed = await attempt(async () => {
+      await printTestTicket(settings, kind);
+      return true;
+    });
+    if (printed) toast(kind === "kot" ? "Test KOT sent" : "Test bill sent");
   };
 
   return section(
@@ -462,7 +511,13 @@ function printSection(print, printers, reload) {
       toggle(showSac, "Print SAC code"),
       toggle(showFooter, "Print footer text"),
       toggle(duplicate, "Mark reprints as DUPLICATE"),
-      toggle(silent, "Print without the Windows dialog"),
+      toggle(showLogo, "Print the logo"),
+      access.has("aggregators") ? toggle(aggregatorPrint, "Print an order slip when an aggregator order is accepted") : null,
+      field("UPI ID", upiId, "Leave empty to print no UPI QR code"),
+      field("UPI QR code", upiMode),
+      toggle(escpos, "Direct thermal printing (ESC/POS)"),
+      cutRow,
+      silentRow,
       field("Bill printer", billPrinter),
       field("KOT printer", kotPrinter, "Leave this as the bill printer when the kitchen uses the same printer."),
       el(
@@ -472,6 +527,127 @@ function printSection(print, printers, reload) {
         el("button", { type: "button", onclick: () => testPrint("kot") }, "Test KOT printer"),
       ),
       saveButton("Save print settings"),
+    ),
+  );
+}
+
+async function toPng(file) {
+  const bitmap = await createImageBitmap(file).catch(() => {
+    throw new Error("That file could not be read as an image");
+  });
+  const scale = Math.min(1, 384 / bitmap.width, 256 / bitmap.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/png");
+}
+
+function logoSection(logo, reload) {
+  const picker = el("input", {
+    type: "file",
+    accept: "image/png,image/jpeg,image/webp,image/bmp",
+    "aria-label": "Choose logo",
+    onchange: async () => {
+      const file = picker.files[0];
+      if (!file) return;
+      const done = await attempt(async () => api.saveLogo(await toPng(file)));
+      if (done !== undefined) await reload("Logo saved");
+    },
+  });
+  return section(
+    "Bill logo",
+    el("p", { class: "muted" }, "Printed at the top of bills. A simple black and white logo prints best."),
+    logo ? el("img", { class: "logo-preview", src: `data:image/png;base64,${logo}`, alt: "Bill logo" }) : null,
+    picker,
+    logo
+      ? el(
+          "button",
+          {
+            type: "button",
+            onclick: async () => {
+              const done = await attempt(() => api.saveLogo(""));
+              if (done !== undefined) await reload("Logo removed");
+            },
+          },
+          "Remove logo",
+        )
+      : null,
+  );
+}
+
+function stationsSection(stations, printers, print, reload) {
+  const direct = print.silent_print || print.escpos;
+  const rows = stations.map((station) => {
+    const name = textInput(station.name, { "aria-label": "Station name" });
+    const printer = printerSelect(printers, station.printer, "Default KOT printer");
+    const active = checkbox(station.active);
+    return el(
+      "div",
+      { class: "staff-row" },
+      el("div", { class: "inline-form" }, name, printer, toggle(active, "On")),
+      el(
+        "div",
+        { class: "inline-form" },
+        el(
+          "button",
+          {
+            class: "small",
+            type: "button",
+            onclick: async () => {
+              const done = await attempt(() =>
+                api.updateKitchenStation(station.id, name.value, printer.value, active.checked),
+              );
+              if (done !== undefined) await reload(`${name.value.trim()} saved`);
+            },
+          },
+          "Save",
+        ),
+        direct
+          ? el(
+              "button",
+              {
+                class: "small",
+                type: "button",
+                onclick: async () => {
+                  const target = printer.value || print.kot_printer || print.bill_printer;
+                  const sent = await attempt(async () => {
+                    await printTestTicket(print, "kot", target, `${station.name} printer test`);
+                    return true;
+                  });
+                  if (sent) toast(`Test sent to ${station.name}`);
+                },
+              },
+              "Test",
+            )
+          : null,
+      ),
+    );
+  });
+  const name = textInput("", { placeholder: "e.g. Bar" });
+  const printer = printerSelect(printers, "", "Default KOT printer");
+  return section(
+    "Kitchen stations",
+    el(
+      "p",
+      { class: "muted" },
+      "Send some menu categories to their own KOT printer, such as a bar printer. Choose the station for each category on the Menu tab.",
+    ),
+    direct
+      ? null
+      : el("p", { class: "warn" }, "Turn on silent or thermal printing so each station prints on its own printer."),
+    rows,
+    form(
+      async () => {
+        const id = await attempt(() => api.addKitchenStation(name.value, printer.value));
+        if (id) await reload("Kitchen station added");
+      },
+      field("New station", name),
+      field("Printer", printer),
+      saveButton("Add station"),
     ),
   );
 }

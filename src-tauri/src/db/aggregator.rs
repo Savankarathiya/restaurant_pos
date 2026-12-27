@@ -497,6 +497,127 @@ pub fn get_aggregator_order(conn: &Connection, order_id: i64) -> Result<Aggregat
     Ok(order)
 }
 
+/// A live order feed the POS checks on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AggregatorConnection {
+    pub channel: String,
+    pub channel_label: String,
+    pub url: String,
+    pub enabled: bool,
+    pub interval_seconds: i64,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
+    /// Whether an API key is saved on this computer.
+    pub has_api_key: bool,
+}
+
+pub fn list_aggregator_connections(conn: &Connection) -> Result<Vec<AggregatorConnection>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.code, c.label, COALESCE(x.url, ''), COALESCE(x.enabled, 0),
+                COALESCE(x.interval_seconds, 30), x.last_checked_at, x.last_error
+         FROM aggregator_channels c
+         LEFT JOIN aggregator_connections x ON x.channel = c.code
+         WHERE c.enabled = 1
+         ORDER BY c.label",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(AggregatorConnection {
+            channel: row.get(0)?,
+            channel_label: row.get(1)?,
+            url: row.get(2)?,
+            enabled: row.get(3)?,
+            interval_seconds: row.get(4)?,
+            last_checked_at: row.get(5)?,
+            last_error: row.get(6)?,
+            has_api_key: false,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn save_aggregator_connection(
+    conn: &Connection,
+    channel: &str,
+    url: &str,
+    enabled: bool,
+    interval_seconds: i64,
+) -> Result<()> {
+    let channel = require_channel(conn, channel, false)?;
+    let url = url.trim();
+    if !url.is_empty() || enabled {
+        crate::feed::check_feed_url(url).map_err(DbError::Invalid)?;
+    }
+    if !(10..=3600).contains(&interval_seconds) {
+        return invalid("check for orders every 10 to 3600 seconds");
+    }
+    conn.execute(
+        "INSERT INTO aggregator_connections (channel, url, enabled, interval_seconds)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (channel) DO UPDATE SET url = excluded.url, enabled = excluded.enabled,
+            interval_seconds = excluded.interval_seconds, last_error = NULL",
+        params![channel, url, enabled, interval_seconds],
+    )?;
+    Ok(())
+}
+
+pub fn record_aggregator_check(
+    conn: &Connection,
+    channel: &str,
+    error: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    require_timestamp(now)?;
+    conn.execute(
+        "UPDATE aggregator_connections SET last_checked_at = ?2, last_error = ?3 WHERE channel = ?1",
+        params![channel, now, error],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FeedImport {
+    pub added: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Adds new orders from a feed. Orders already recorded are skipped, and one
+/// bad order does not stop the rest.
+pub fn import_feed_orders(
+    conn: &Connection,
+    channel: &str,
+    orders: Vec<crate::feed::FeedOrder>,
+    now: &str,
+) -> Result<FeedImport> {
+    require_timestamp(now)?;
+    let channel = require_channel(conn, channel.trim(), true)?;
+    let mut result = FeedImport::default();
+    for order in orders {
+        let id = order.external_order_id.trim().to_string();
+        let known: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM aggregator_orders WHERE channel = ?1 AND external_order_id = ?2)",
+            params![channel, id],
+            |row| row.get(0),
+        )?;
+        if known {
+            result.skipped += 1;
+            continue;
+        }
+        let input = AggregatorOrderInput {
+            channel: channel.clone(),
+            external_order_id: id.clone(),
+            lines: order.lines,
+            food_value_paise: order.food_value_paise,
+        };
+        match receive_aggregator_order(conn, &input, now) {
+            Ok(_) => result.added += 1,
+            Err(DbError::Invalid(message)) => result.errors.push(format!("order {id}: {message}")),
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(result)
+}
+
 fn require_channel(conn: &Connection, code: &str, must_be_enabled: bool) -> Result<String> {
     let row: Option<(String, bool)> = conn
         .query_row(

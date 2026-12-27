@@ -53,6 +53,94 @@ pub fn print_silent(window: &WebviewWindow, printer: &str, paper_width_mm: i64) 
     }
 }
 
+/// Sends raw printer commands, such as ESC/POS, through the Windows spooler.
+pub fn print_raw(printer: &str, title: &str, bytes: &[u8]) -> Result<(), String> {
+    let printer = printer.trim();
+    if printer.is_empty() {
+        return Err("choose a printer in Settings".into());
+    }
+    let _guard = PRINT_LOCK
+        .lock()
+        .map_err(|_| "printer lock poisoned".to_string())?;
+    #[cfg(windows)]
+    {
+        windows_raw::print(printer, title, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, bytes);
+        Err("thermal printing is available on Windows".into())
+    }
+}
+
+#[cfg(windows)]
+mod windows_raw {
+    use windows_sys::Win32::Graphics::Printing::{
+        AbortPrinter, ClosePrinter, EndDocPrinter, EndPagePrinter, OpenPrinterW, StartDocPrinterW,
+        StartPagePrinter, WritePrinter, DOC_INFO_1W, PRINTER_HANDLE,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct Handle(PRINTER_HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { ClosePrinter(self.0) };
+        }
+    }
+
+    pub fn print(printer: &str, title: &str, bytes: &[u8]) -> Result<(), String> {
+        let name = wide(printer);
+        let mut handle = PRINTER_HANDLE::default();
+        if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, std::ptr::null()) } == 0 {
+            return Err(format!("cannot open printer {printer}"));
+        }
+        let handle = Handle(handle);
+        let mut doc_name = wide(title);
+        let mut datatype = wide("RAW");
+        let info = DOC_INFO_1W {
+            pDocName: doc_name.as_mut_ptr(),
+            pOutputFile: std::ptr::null_mut(),
+            pDatatype: datatype.as_mut_ptr(),
+        };
+        if unsafe { StartDocPrinterW(handle.0, 1, &info) } == 0 {
+            return Err(format!("{printer} did not accept a thermal print job"));
+        }
+        let sent = unsafe { write_all(handle.0, bytes) };
+        if let Err(error) = sent {
+            unsafe { AbortPrinter(handle.0) };
+            return Err(error);
+        }
+        if unsafe { EndDocPrinter(handle.0) } == 0 {
+            return Err("the printer did not finish the job".into());
+        }
+        Ok(())
+    }
+
+    unsafe fn write_all(handle: PRINTER_HANDLE, bytes: &[u8]) -> Result<(), String> {
+        if StartPagePrinter(handle) == 0 {
+            return Err("cannot start the print page".into());
+        }
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let chunk = &bytes[offset..];
+            let mut written = 0u32;
+            let ok = WritePrinter(handle, chunk.as_ptr().cast(), chunk.len() as u32, &mut written);
+            if ok == 0 || written == 0 {
+                return Err("cannot send data to the printer".into());
+            }
+            offset += written as usize;
+        }
+        if EndPagePrinter(handle) == 0 {
+            return Err("cannot finish the print page".into());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     #[test]

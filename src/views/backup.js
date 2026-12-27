@@ -1,4 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import { access } from "../access.js";
 import { api } from "../api.js";
 import { checkbox, field, form, saveButton, section, textInput, toggle } from "../forms.js";
 import { attempt, el, fill, formatTime, toast } from "../ui.js";
@@ -111,6 +112,13 @@ export function backupSection(app) {
 }
 
 function backupBody(app, status, redraw) {
+  if (!access.can("owner")) {
+    return [
+      status.set_up && status.unlocked ? summary(status, redraw) : el("p", { class: "warn" }, status.warning ?? "Backups are paused."),
+      el("p", { class: "muted" }, "Only an owner can restore a backup or change backup settings."),
+      historyBlock(status.recent),
+    ];
+  }
   if (!status.set_up) return [setupForm(redraw), restoreButton(app)];
   return [
     status.unlocked ? null : unlockForm(redraw),
@@ -118,6 +126,7 @@ function backupBody(app, status, redraw) {
     destinationsBlock(status, redraw),
     optionsForm(status.options, redraw),
     passwordBlock(redraw),
+    vendorBlock(status, redraw),
     historyBlock(status.recent),
     restoreButton(app),
   ];
@@ -354,6 +363,30 @@ function passwordBlock(redraw) {
         },
       },
       "Make a new recovery key",
+    ),
+  );
+}
+
+function vendorBlock(status, redraw) {
+  const on = status.vendor_recovery_enabled;
+  if (!status.vendor_recovery_available && !on) return null;
+  const secret = passwordInput("Backup password or recovery key");
+  return el(
+    "div",
+    { class: "backup-block" },
+    el("h4", {}, "Supplier recovery"),
+    el(
+      "p",
+      { class: "muted" },
+      "When this is on, the company that supplied Restaurent POS can open your backups if you lose both the backup password and the recovery key. This also means the supplier could read those backups. Changes apply to backups saved from now on.",
+    ),
+    el("p", { class: on ? "warn" : "" }, on ? "Supplier recovery is on." : "Supplier recovery is off."),
+    form(
+      async () => {
+        const done = await attempt(() => api.backupSetVendorRecovery(secret.value, !on));
+        if (done !== undefined) await redraw(on ? "Supplier recovery turned off" : "Supplier recovery turned on");
+      },
+      el("div", { class: "form-row inline" }, secret, saveButton(on ? "Turn off" : "Turn on")),
     ),
   );
 }

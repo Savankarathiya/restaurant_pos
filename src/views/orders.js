@@ -48,7 +48,14 @@ export async function renderOrders(app) {
               el(
                 "tr",
                 { class: "clickable", onclick: () => app.openSession(s.id) },
-                el("td", {}, sessionLabel(s.kind, s.table_name, s.id)),
+                el(
+                  "td",
+                  {},
+                  s.split_from_session_id
+                    ? `${sessionLabel(s.kind, s.table_name, s.id)} · split bill`
+                    : sessionLabel(s.kind, s.table_name, s.id),
+                  s.bill_printed ? el("span", { class: "badge-warn bill-printed" }, "Bill printed") : null,
+                ),
                 el("td", {}, formatTime(s.opened_at)),
                 el("td", { class: "num" }, s.line_count),
                 el("td", { class: "num" }, formatPaise(s.items_subtotal_paise)),

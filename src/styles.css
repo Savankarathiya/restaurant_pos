@@ -948,10 +948,155 @@ table.compare th {
   background: var(--danger);
 }
 
+.sign-in {
+  max-width: 28rem;
+  margin: 3rem auto;
+  background: #fff;
+  border-radius: 6px;
+}
+
+.sign-in .settings-form > button.link {
+  margin-top: 1rem;
+}
+
+.staff-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.staff-row {
+  margin-bottom: 0.75rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.staff-row .inline-form {
+  margin-bottom: 0.4rem;
+}
+
+.staff-row .inline-form input[type="text"],
+.staff-row .inline-form input[type="password"],
+.staff-row .inline-form select {
+  flex: 1;
+  min-width: 8rem;
+  max-width: 100%;
+}
+
+details.staff-row summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+
+.station-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-left: 0.5rem;
+}
+
+.prebill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.6rem 0;
+}
+
+.bill-printed {
+  align-self: flex-start;
+}
+
+td .bill-printed {
+  margin-left: 0.5rem;
+}
+
+.logo-preview {
+  display: block;
+  max-width: 12rem;
+  max-height: 8rem;
+  margin-bottom: 0.75rem;
+  border: 1px solid var(--border);
+}
+
+.settings-form > input[type="file"] {
+  display: block;
+  margin-bottom: 0.75rem;
+}
+
+.subscription-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.5rem 1rem;
+  background: #ddf4ff;
+  color: #0a3069;
+}
+
+.subscription-banner.warn {
+  background: #fff8c5;
+  color: #6b4e00;
+}
+
+.subscription-banner.danger {
+  background: #ffebe9;
+  color: #a40e26;
+  font-weight: 600;
+}
+
+.activation {
+  max-width: 36rem;
+}
+
+.activation.inline {
+  margin: 0;
+}
+
+.computer-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.5rem 0 1rem;
+}
+
+.computer-id code {
+  padding: 0.25rem 0.5rem;
+  border-radius: 4px;
+  background: #f0f2f4;
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  user-select: all;
+}
+
+.module-list {
+  margin: 0 0 0.75rem;
+  padding: 0;
+  list-style: none;
+  line-height: 1.6;
+}
+
 /* Printing: only #print-root is printed; its size comes from print settings. */
 
 #print-root {
   display: none;
+}
+
+.print-logo {
+  display: block;
+  max-width: 70%;
+  max-height: 25mm;
+  margin: 0 auto 0.3em;
+}
+
+.print-qr {
+  display: block;
+  width: min(35mm, 80%);
+  height: auto;
+  margin: 0.2em auto;
 }
 
 @media print {

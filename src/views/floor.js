@@ -1,6 +1,7 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
 import { formatPaise } from "../money.js";
-import { attempt, el, formatTime, toast } from "../ui.js";
+import { attempt, el, fill, formatTime, toast } from "../ui.js";
 import { newTakeawayButton } from "./orders.js";
 
 const STATUS_LABELS = {
@@ -14,6 +15,7 @@ export async function renderFloor(app) {
   const tables = await attempt(() => api.listTables());
   if (!tables) return;
   let editingId = null;
+  const manager = access.manages();
 
   const grid = el("div", { class: "table-grid" });
 
@@ -73,14 +75,14 @@ export async function renderFloor(app) {
     if (!table.open_session_id) {
       if (table.status === "free") {
         actions.push(["Reserve", () => setStatus(table, "reserved")]);
-        actions.push(["Deactivate", () => setStatus(table, "inactive")]);
+        if (manager) actions.push(["Deactivate", () => setStatus(table, "inactive")]);
       } else if (table.status === "reserved") {
         actions.push(["Unreserve", () => setStatus(table, "free")]);
-      } else if (table.status === "inactive") {
+      } else if (table.status === "inactive" && manager) {
         actions.push(["Activate", () => setStatus(table, "free")]);
       }
     }
-    actions.push([
+    if (manager) actions.push([
       "Edit",
       () => {
         editingId = table.id;
@@ -104,6 +106,7 @@ export async function renderFloor(app) {
         el("span", { class: "seats" }, `${table.seats} seats`),
       ),
       el("span", { class: "status-pill" }, STATUS_LABELS[table.status]),
+      table.bill_printed ? el("span", { class: "badge-warn bill-printed" }, "Bill printed") : null,
       table.open_session_id
         ? el(
             "div",
@@ -139,16 +142,27 @@ export async function renderFloor(app) {
     grid.replaceChildren(
       ...(tables.length
         ? tables.map(card)
-        : [el("p", { class: "muted" }, "No tables yet. Add your first table above.")]),
+        : [
+            el(
+              "p",
+              { class: "muted" },
+              manager
+                ? "No tables yet. Add your first table above."
+                : access.phase === "grace"
+                  ? "No tables yet. Renew the subscription to add tables."
+                  : "No tables yet. Ask a manager to add tables.",
+            ),
+          ]),
     );
   }
 
   const nameInput = el("input", { type: "text", placeholder: "Table name, e.g. T1" });
   const seatsInput = el("input", { type: "number", min: "1", value: "4", "aria-label": "Seats" });
 
-  app.panel.replaceChildren(
+  fill(
+    app.panel,
     el("div", { class: "view-header" }, el("h2", {}, "Floor"), newTakeawayButton(app)),
-    el(
+    manager && el(
       "form",
       {
         class: "inline-form",

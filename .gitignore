@@ -5,3 +5,8 @@ src-tauri/gen/schemas/
 *.sqlite3
 *.sqlite3-*
 *.log
+vendor-secret.json
+customers.json
+customers.previous.json
+activation.json
+license.key

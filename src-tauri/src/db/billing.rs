@@ -69,7 +69,7 @@ pub struct Customer {
 }
 
 impl Customer {
-    fn normalized(&self) -> Result<Option<Customer>> {
+    pub(crate) fn normalized(&self) -> Result<Option<Customer>> {
         let tidy = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -589,6 +589,7 @@ pub struct BillDetail {
     pub table_name: Option<String>,
     pub lines: Vec<OrderLine>,
     pub print_count: i64,
+    pub staff_name: Option<String>,
 }
 
 pub fn get_bill_detail(conn: &Connection, bill_id: i64) -> Result<BillDetail> {
@@ -615,5 +616,6 @@ pub fn get_bill_detail(conn: &Connection, bill_id: i64) -> Result<BillDetail> {
         table_name,
         lines,
         print_count,
+        staff_name: super::bill_staff_name(conn, bill_id)?,
     })
 }

@@ -44,6 +44,9 @@ pub struct BackupStatus {
     pub recent: Vec<BackupRun>,
     /// Short text for the header badge; `None` when all is well.
     pub warning: Option<String>,
+    /// Whether this build of the app carries a vendor backup key.
+    pub vendor_recovery_available: bool,
+    pub vendor_recovery_enabled: bool,
 }
 
 pub struct BackupService {
@@ -53,6 +56,7 @@ pub struct BackupService {
     pending: Option<PreparedRestore>,
     adopt: Option<(Vec<KeySlot>, BackupKey)>,
     restore_wait: Duration,
+    vendor_key: Option<[u8; 32]>,
 }
 
 impl BackupService {
@@ -69,7 +73,12 @@ impl BackupService {
             pending: None,
             adopt: None,
             restore_wait: RESTORE_WAIT,
+            vendor_key: crate::license::vendor_keys().backup_key(),
         })
+    }
+
+    pub fn set_vendor_key(&mut self, key: Option<[u8; 32]>) {
+        self.vendor_key = key;
     }
 
     /// Tests shorten the pause before a restore runs.
@@ -133,6 +142,8 @@ impl BackupService {
             last_run,
             recent: self.config.history.iter().rev().take(RECENT_RUNS).cloned().collect(),
             warning,
+            vendor_recovery_available: self.vendor_key.is_some(),
+            vendor_recovery_enabled: self.config.slots.iter().any(|s| s.kind == SlotKind::Vendor),
         }
     }
 
@@ -201,6 +212,25 @@ impl BackupService {
         self.replace_slot(KeySlot::seal(SlotKind::Recovery, &recovery, &key)?);
         self.save()?;
         Ok(recovery)
+    }
+
+    /// Checks the backup password or recovery key without changing anything.
+    pub fn verify_secret(&self, secret: &str) -> Result<()> {
+        self.open_key(secret).map(drop)
+    }
+
+    /// Turns vendor recovery on or off for backups written from now on.
+    pub fn set_vendor_recovery(&mut self, current: &str, enabled: bool) -> Result<()> {
+        let key = self.open_key(current)?;
+        if enabled {
+            let vendor = self.vendor_key.ok_or_else(|| {
+                BackupError::Invalid("this version of the app does not offer vendor recovery".into())
+            })?;
+            self.replace_slot(KeySlot::seal_for_vendor(&vendor, &key)?);
+        } else {
+            self.config.slots.retain(|s| s.kind != SlotKind::Vendor);
+        }
+        self.save()
     }
 
     pub fn add_destination(&mut self, path: &str, label: &str, kind: Option<DestinationKind>) -> Result<Destination> {
@@ -365,8 +395,10 @@ impl BackupService {
             self.restore_wait,
             random_id(),
         )?;
-        if !self.config.is_set_up() {
-            let header = read_header(&fs::read(file)?)?;
+        let header = read_header(&fs::read(file)?)?;
+        let rescued = !header.slots.iter().any(|s| s.kind == SlotKind::Password)
+            && header.slots.iter().any(|s| s.kind == SlotKind::Vendor);
+        if !self.config.is_set_up() || rescued {
             self.adopt = open_slots(&header.slots, secret).map(|key| (header.slots, key));
         }
         let preview = prepared.preview.clone();
@@ -408,6 +440,22 @@ impl BackupService {
                 self.config.key_id = None;
                 self.store_key(&key)?;
                 self.save()?;
+            } else {
+                // A vendor-rescued backup brings a new recovery key for this install.
+                match self.key() {
+                    Ok(current) if current == key => {
+                        for slot in slots.into_iter().filter(|s| s.kind == SlotKind::Recovery) {
+                            self.replace_slot(slot);
+                        }
+                        self.save()?;
+                    }
+                    Err(BackupError::Locked) => {
+                        self.config.slots = slots;
+                        self.store_key(&key)?;
+                        self.save()?;
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(outcome)

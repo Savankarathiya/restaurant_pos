@@ -10,7 +10,7 @@
 //! Each rewrite keeps the file it replaces as `<name>.prev.rpbak`.
 
 mod config;
-mod crypto;
+use rpos_shared::backup as crypto;
 mod restore;
 mod run;
 mod secret;
@@ -18,7 +18,9 @@ mod service;
 mod snapshot;
 
 pub use config::*;
-pub use crypto::{generate_recovery_key, normalize_recovery_key, read_header, BackupKey, FileHeader};
+pub use crypto::{
+    generate_recovery_key, normalize_recovery_key, read_header, BackupKey, BackupKind, FileHeader,
+};
 pub use restore::*;
 pub use run::*;
 pub use secret::*;
@@ -26,26 +28,10 @@ pub use service::*;
 pub use snapshot::*;
 
 use crate::db::DbError;
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const FILE_EXTENSION: &str = "rpbak";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupKind {
-    Settings,
-    Orders,
-}
-
-impl BackupKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            BackupKind::Settings => "settings",
-            BackupKind::Orders => "orders",
-        }
-    }
-}
 
 #[derive(Debug)]
 pub enum BackupError {
@@ -78,6 +64,19 @@ impl std::error::Error for BackupError {}
 impl From<std::io::Error> for BackupError {
     fn from(err: std::io::Error) -> Self {
         BackupError::Io(err)
+    }
+}
+
+impl From<crypto::BackupError> for BackupError {
+    fn from(err: crypto::BackupError) -> Self {
+        use crypto::BackupError as E;
+        match err {
+            E::WrongSecret => BackupError::WrongSecret,
+            E::Damaged => BackupError::Damaged,
+            E::NotABackup(m) => BackupError::NotABackup(m),
+            E::Invalid(m) => BackupError::Invalid(m),
+            E::Io(e) => BackupError::Io(e),
+        }
     }
 }
 

@@ -1,8 +1,13 @@
+pub mod access;
 pub mod backup;
+mod commands;
 pub mod db;
+pub mod escpos;
+pub mod feed;
 pub mod gst;
 pub mod gstin;
 pub mod intake;
+pub mod license;
 pub mod printer;
 pub mod register;
 pub mod time;
@@ -27,6 +32,9 @@ struct AppState {
     backup_error: Option<String>,
     intake: Mutex<Option<intake::IntakeServer>>,
     intake_error: Mutex<Option<String>>,
+    session: Mutex<commands::Session>,
+    licensing: Mutex<license::Licensing>,
+    feed_lock: Mutex<()>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -158,7 +166,16 @@ fn db_status(state: State<'_, AppState>) -> db::DbStatus {
 
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> CmdResult<db::AllSettings> {
-    with_db(&state, db::load_all_settings)
+    let mut settings = with_db(&state, db::load_all_settings)?;
+    let license = commands::license_status(&state);
+    if !license.has(license::Module::Floor) {
+        settings.operations.dine_in_enabled = false;
+        settings.operations.takeaway_enabled = true;
+    }
+    if !license.has(license::Module::Printing) {
+        settings.operations.kot_enabled = false;
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -186,7 +203,18 @@ fn save_operation_settings(
     state: State<'_, AppState>,
     settings: db::OperationSettings,
 ) -> CmdResult<()> {
+    let license = commands::license_status(&state);
     with_master(&state, |conn| {
+        // Keep the saved choices for modules this license leaves out.
+        let stored = db::load_operation_settings(conn)?;
+        let mut settings = settings;
+        if !license.has(license::Module::Floor) {
+            settings.dine_in_enabled = stored.dine_in_enabled;
+            settings.takeaway_enabled = stored.takeaway_enabled;
+        }
+        if !license.has(license::Module::Printing) {
+            settings.kot_enabled = stored.kot_enabled;
+        }
         db::save_operation_settings(conn, &settings, &time::now_kolkata())
     })
 }
@@ -306,7 +334,18 @@ fn update_table(state: State<'_, AppState>, table_id: i64, name: String, seats: 
 fn set_table_status(state: State<'_, AppState>, table_id: i64, status: String) -> CmdResult<()> {
     let status =
         db::TableStatus::parse(&status).ok_or_else(|| format!("unknown table status {status:?}"))?;
-    with_master(&state, |conn| db::set_table_status(conn, table_id, status))
+    let manager = commands::current_role(&state).is_some_and(|r| r >= db::Role::Manager);
+    with_master(&state, |conn| {
+        if !manager {
+            let inactive = db::list_dining_tables(conn)?
+                .iter()
+                .any(|t| t.id == table_id && t.status == db::TableStatus::Inactive);
+            if inactive || status == db::TableStatus::Inactive {
+                return Err(db::DbError::Invalid("only a manager or owner can do this".into()));
+            }
+        }
+        db::set_table_status(conn, table_id, status)
+    })
 }
 
 #[tauri::command]
@@ -376,8 +415,9 @@ fn finalize_bill(
     payments: Vec<db::PaymentPart>,
     customer: Option<db::Customer>,
 ) -> CmdResult<db::Bill> {
+    let staff = commands::signed_in_staff(&state);
     with_db(&state, |conn| {
-        db::finalize_bill_with_payments(
+        let bill = db::finalize_bill_with_payments(
             conn,
             session_id,
             discount,
@@ -385,7 +425,11 @@ fn finalize_bill(
             &payments,
             &customer.unwrap_or_default(),
             &time::now_kolkata(),
-        )
+        )?;
+        if let Some(staff) = &staff {
+            db::record_bill_staff(conn, bill.id, staff)?;
+        }
+        Ok(bill)
     })
 }
 
@@ -412,6 +456,33 @@ fn merge_sessions(
             db::merge_sessions(conn, from_session_id, into_session_id, &time::now_kolkata())?;
         let note = kot.map(|id| db::kot_document(conn, id)).transpose()?;
         Ok((session_id, note))
+    })
+}
+
+#[tauri::command]
+fn split_bill(
+    state: State<'_, AppState>,
+    session_id: i64,
+    picks: Vec<db::LinePick>,
+) -> CmdResult<i64> {
+    with_db(&state, |conn| db::split_bill(conn, session_id, &picks, &time::now_kolkata()))
+}
+
+#[tauri::command]
+fn move_order_lines(
+    state: State<'_, AppState>,
+    session_id: i64,
+    table_id: i64,
+    picks: Vec<db::LinePick>,
+) -> CmdResult<(i64, Vec<db::KotDocument>)> {
+    with_db(&state, |conn| {
+        let (dest, notes) =
+            db::move_order_lines(conn, session_id, table_id, &picks, &time::now_kolkata())?;
+        let notes = notes
+            .into_iter()
+            .map(|id| db::kot_document(conn, id))
+            .collect::<db::Result<Vec<_>>>()?;
+        Ok((dest, notes))
     })
 }
 
@@ -551,7 +622,8 @@ fn restart_intake(app: &AppHandle) {
             return;
         }
     };
-    if !settings.enabled {
+    let licensed = commands::license_status(&state).has(license::Module::Aggregators);
+    if !settings.enabled || !licensed {
         if let Ok(mut slot) = state.intake_error.lock() {
             *slot = None;
         }
@@ -579,12 +651,28 @@ fn restart_intake(app: &AppHandle) {
 
 fn handle_intake(app: &AppHandle, method: &str, url: &str, body: &str) -> intake::IntakeReply {
     let path = url.split('?').next().unwrap_or(url);
+    let state = app.state::<AppState>();
+    if !commands::license_status(&state).has(license::Module::Aggregators) {
+        return intake::IntakeReply {
+            status: 403,
+            content_type: "text/plain; charset=utf-8",
+            body: "Aggregators are not included in this license".into(),
+        };
+    }
     if method == "GET" && (path == "/" || path == "/index.html") {
+        let channels = with_db(&state, |conn| db::list_aggregator_channels(conn, true)).unwrap_or_default();
         return intake::IntakeReply {
             status: 200,
             content_type: "text/html; charset=utf-8",
-            body: intake::tablet_page().to_string(),
+            body: intake::tablet_page(&channels),
         };
+    }
+    if method == "POST" && path == "/api/feed" {
+        let (status, body) = match commands::receive_tablet_feed(app, body) {
+            Ok(message) => (200, message),
+            Err(error) => (400, error),
+        };
+        return intake::IntakeReply { status, content_type: "text/plain; charset=utf-8", body };
     }
     if method == "POST" && path == "/api/orders" {
         return match receive_tablet_order(app, body) {
@@ -792,9 +880,10 @@ fn accept_aggregator_order(
     state: State<'_, AppState>,
     order_id: i64,
 ) -> CmdResult<Option<db::KotDocument>> {
+    let printing = commands::license_status(&state).has(license::Module::Printing);
     with_db(&state, |conn| {
         let kot_id = db::accept_aggregator_order(conn, order_id, &time::now_kolkata())?;
-        kot_id.map(|id| db::kot_document(conn, id)).transpose()
+        kot_id.filter(|_| printing).map(|id| db::kot_document(conn, id)).transpose()
     })
 }
 
@@ -928,51 +1017,25 @@ fn restore_cancel(state: State<'_, AppState>) -> CmdResult<()> {
 
 #[tauri::command]
 fn restore_execute(
+    app: AppHandle,
     state: State<'_, AppState>,
     token: String,
     confirm_text: String,
     accept_lost_bills: bool,
 ) -> CmdResult<backup::RestoreOutcome> {
-    with_backup(&state, |conn, service| {
+    let outcome = with_backup(&state, |conn, service| {
         service.execute_restore(conn, &token, &confirm_text, accept_lost_bills, &time::now_kolkata())
-    })
+    })?;
+    // Staff accounts may have changed with the restored data.
+    commands::sign_out(&state);
+    restart_intake(&app);
+    Ok(outcome)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let dir = data_dir(app);
-            let (db, path, open_error) = match dir.as_deref().map_err(Clone::clone).and_then(open_database) {
-                Ok((conn, path)) => (Some(conn), Some(path), None),
-                Err(error) => (None, None, Some(error)),
-            };
-            let (backup, backup_error) = match dir.as_deref().map_err(Clone::clone).and_then(|dir| {
-                BackupService::open(dir, Box::new(SystemSecretStore)).map_err(|e| e.to_string())
-            }) {
-                Ok(service) => (Some(service), None),
-                Err(error) => (None, Some(error)),
-            };
-            app.manage(AppState {
-                db: Mutex::new(db),
-                path,
-                open_error,
-                backup: Mutex::new(backup),
-                backup_error,
-                intake: Mutex::new(None),
-                intake_error: Mutex::new(None),
-            });
-            start_backup_timer(app.handle().clone());
-            restart_intake(app.handle());
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
-                backup_on_close(&window.state::<AppState>());
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
+    let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+        Box::new(tauri::generate_handler![
             db_status,
             get_settings,
             save_gst_settings,
@@ -1016,6 +1079,8 @@ pub fn run() {
             finalize_bill,
             move_session,
             merge_sessions,
+            split_bill,
+            move_order_lines,
             cancel_session,
             list_bills,
             get_bill_detail,
@@ -1052,7 +1117,78 @@ pub fn run() {
             restore_prepare,
             restore_cancel,
             restore_execute,
-        ])
+            commands::access_status,
+            commands::staff_sign_in,
+            commands::staff_sign_out,
+            commands::staff_reset_owner_pin,
+            commands::staff_change_own_pin,
+            commands::list_staff,
+            commands::add_staff,
+            commands::update_staff,
+            commands::set_staff_pin,
+            commands::set_staff_login,
+            commands::install_license,
+            commands::backup_set_vendor_recovery,
+            commands::get_logo,
+            commands::save_logo,
+            commands::list_kitchen_stations,
+            commands::add_kitchen_station,
+            commands::update_kitchen_station,
+            commands::set_category_station,
+            commands::aggregator_slip,
+            commands::print_escpos,
+            commands::preview_prebill,
+            commands::record_prebill,
+            commands::print_escpos_test,
+            commands::list_aggregator_connections,
+            commands::save_aggregator_connection,
+            commands::check_aggregator_feed,
+        ]);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = data_dir(app);
+            let (db, path, open_error) = match dir.as_deref().map_err(Clone::clone).and_then(open_database) {
+                Ok((conn, path)) => (Some(conn), Some(path), None),
+                Err(error) => (None, None, Some(error)),
+            };
+            let (backup, backup_error) = match dir.as_deref().map_err(Clone::clone).and_then(|dir| {
+                BackupService::open(dir, Box::new(SystemSecretStore)).map_err(|e| e.to_string())
+            }) {
+                Ok(service) => (Some(service), None),
+                Err(error) => (None, Some(error)),
+            };
+            let licensing = license::Licensing::start(dir.as_deref().ok());
+            app.manage(AppState {
+                session: Mutex::new(commands::Session::default()),
+                licensing: Mutex::new(licensing),
+                feed_lock: Mutex::new(()),
+                db: Mutex::new(db),
+                path,
+                open_error,
+                backup: Mutex::new(backup),
+                backup_error,
+                intake: Mutex::new(None),
+                intake_error: Mutex::new(None),
+            });
+            start_backup_timer(app.handle().clone());
+            restart_intake(app.handle());
+            commands::start_feed_timer(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { .. } = event {
+                backup_on_close(&window.state::<AppState>());
+            }
+        })
+        .invoke_handler(move |invoke| {
+            let state = invoke.message.webview_ref().state::<AppState>();
+            if let Err(error) = commands::authorize(&state, invoke.message.command()) {
+                invoke.resolver.reject(error);
+                return true;
+            }
+            handler(invoke)
+        })
         .run(tauri::generate_context!())
         .expect("error while running Restaurent POS");
 }

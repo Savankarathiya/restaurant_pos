@@ -56,6 +56,9 @@ export const api = {
   moveSession: (sessionId, tableId) => invoke("move_session", { sessionId, tableId }),
   mergeSessions: (fromSessionId, intoSessionId) =>
     invoke("merge_sessions", { fromSessionId, intoSessionId }),
+  splitBill: (sessionId, picks) => invoke("split_bill", { sessionId, picks }),
+  moveOrderLines: (sessionId, tableId, picks) =>
+    invoke("move_order_lines", { sessionId, tableId, picks }),
   listBills: (limit) => invoke("list_bills", { limit }),
   getBillDetail: (billId) => invoke("get_bill_detail", { billId }),
   previewBillPrint: (billId) => invoke("preview_bill_print", { billId }),
@@ -106,4 +109,41 @@ export const api = {
   restoreCancel: () => invoke("restore_cancel"),
   restoreExecute: (token, confirmText, acceptLostBills) =>
     invoke("restore_execute", { token, confirmText, acceptLostBills }),
+  backupSetVendorRecovery: (current, enabled) =>
+    invoke("backup_set_vendor_recovery", { current, enabled }),
+
+  accessStatus: () => invoke("access_status"),
+  staffSignIn: (staffId, pin) => invoke("staff_sign_in", { staffId, pin }),
+  staffSignOut: () => invoke("staff_sign_out"),
+  staffResetOwnerPin: (staffId, backupSecret, pin) =>
+    invoke("staff_reset_owner_pin", { staffId, backupSecret, pin }),
+  staffChangeOwnPin: (current, pin) => invoke("staff_change_own_pin", { current, pin }),
+  listStaff: () => invoke("list_staff"),
+  addStaff: (name, role, pin) => invoke("add_staff", { name, role, pin }),
+  updateStaff: (staffId, name, role, active) => invoke("update_staff", { staffId, name, role, active }),
+  setStaffPin: (staffId, pin) => invoke("set_staff_pin", { staffId, pin }),
+  setStaffLogin: (enabled) => invoke("set_staff_login", { enabled }),
+  installLicense: (key) => invoke("install_license", { key }),
+
+  getLogo: () => invoke("get_logo"),
+  saveLogo: (logo) => invoke("save_logo", { logo }),
+  listKitchenStations: () => invoke("list_kitchen_stations"),
+  addKitchenStation: (name, printer) => invoke("add_kitchen_station", { name, printer }),
+  updateKitchenStation: (stationId, name, printer, active) =>
+    invoke("update_kitchen_station", { stationId, name, printer, active }),
+  setCategoryStation: (categoryId, stationId) =>
+    invoke("set_category_station", { categoryId, stationId }),
+  printEscpos: (job) => invoke("print_escpos", { job }),
+  previewPrebill: (sessionId, discount, adjustmentsPaise, customer) =>
+    invoke("preview_prebill", { sessionId, discount, adjustmentsPaise, customer }),
+  recordPrebill: (sessionId, discount, adjustmentsPaise, customer) =>
+    invoke("record_prebill", { sessionId, discount, adjustmentsPaise, customer }),
+  printEscposTest: (settings, printer, title) =>
+    invoke("print_escpos_test", { settings, printer, title }),
+
+  aggregatorSlip: (orderId) => invoke("aggregator_slip", { orderId }),
+  listAggregatorConnections: () => invoke("list_aggregator_connections"),
+  saveAggregatorConnection: (channel, url, enabled, intervalSeconds, apiKey) =>
+    invoke("save_aggregator_connection", { channel, url, enabled, intervalSeconds, apiKey }),
+  checkAggregatorFeed: (channel) => invoke("check_aggregator_feed", { channel }),
 };

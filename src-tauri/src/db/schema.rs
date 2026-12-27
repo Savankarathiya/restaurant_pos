@@ -489,6 +489,99 @@ ALTER TABLE shop_settings ADD COLUMN bill_printer TEXT NOT NULL DEFAULT '';
 ALTER TABLE shop_settings ADD COLUMN kot_printer TEXT NOT NULL DEFAULT '';
 ";
 
+/// Split bills: a second open session may sit on the same table while part of
+/// the order is billed separately. The table's own open order stays unique.
+pub const MIGRATION_V7: &str = "
+ALTER TABLE order_sessions ADD COLUMN split_from_session_id INTEGER
+    REFERENCES order_sessions (id);
+
+DROP INDEX idx_order_sessions_one_open_per_table;
+CREATE UNIQUE INDEX idx_order_sessions_one_open_per_table
+    ON order_sessions (table_id)
+    WHERE status = 'open' AND table_id IS NOT NULL AND split_from_session_id IS NULL;
+";
+
+/// Staff logins, thermal printing, kitchen stations, bill logo and UPI QR,
+/// and live aggregator connections.
+pub const MIGRATION_V8: &str = concat!(
+    "
+ALTER TABLE shop_settings ADD COLUMN escpos_print INTEGER NOT NULL DEFAULT 0
+    CHECK (escpos_print IN (0, 1));
+ALTER TABLE shop_settings ADD COLUMN auto_cut INTEGER NOT NULL DEFAULT 1
+    CHECK (auto_cut IN (0, 1));
+ALTER TABLE shop_settings ADD COLUMN print_show_logo INTEGER NOT NULL DEFAULT 1
+    CHECK (print_show_logo IN (0, 1));
+ALTER TABLE shop_settings ADD COLUMN logo_png TEXT NOT NULL DEFAULT '';
+ALTER TABLE shop_settings ADD COLUMN upi_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE shop_settings ADD COLUMN upi_qr_mode TEXT NOT NULL DEFAULT 'upi_only'
+    CHECK (upi_qr_mode IN ('off', 'upi_only', 'always'));
+ALTER TABLE shop_settings ADD COLUMN aggregator_print_on_accept INTEGER NOT NULL DEFAULT 0
+    CHECK (aggregator_print_on_accept IN (0, 1));
+ALTER TABLE shop_settings ADD COLUMN staff_login_enabled INTEGER NOT NULL DEFAULT 0
+    CHECK (staff_login_enabled IN (0, 1));
+
+CREATE TABLE kitchen_stations (
+    id      INTEGER PRIMARY KEY,
+    name    TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (trim(name) <> ''),
+    printer TEXT NOT NULL DEFAULT '',
+    active  INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+);
+ALTER TABLE menu_categories ADD COLUMN kitchen_station_id INTEGER
+    REFERENCES kitchen_stations (id);
+
+CREATE TABLE staff (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (trim(name) <> ''),
+    role       TEXT NOT NULL CHECK (role IN ('owner', 'manager', 'cashier')),
+    pin_salt   TEXT NOT NULL,
+    pin_hash   TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT NOT NULL CHECK (", ts_check!("created_at"), ")
+);
+
+CREATE TABLE bill_staff (
+    bill_id    INTEGER PRIMARY KEY REFERENCES bills (id),
+    staff_id   INTEGER NOT NULL REFERENCES staff (id),
+    staff_name TEXT NOT NULL
+);
+CREATE TRIGGER bill_staff_no_update BEFORE UPDATE ON bill_staff
+BEGIN
+    SELECT RAISE(ABORT, 'finalized bills are immutable');
+END;
+CREATE TRIGGER bill_staff_no_delete BEFORE DELETE ON bill_staff
+BEGIN
+    SELECT RAISE(ABORT, 'finalized bills are immutable');
+END;
+
+CREATE TABLE aggregator_connections (
+    channel          TEXT PRIMARY KEY REFERENCES aggregator_channels (code),
+    url              TEXT NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    interval_seconds INTEGER NOT NULL DEFAULT 30 CHECK (interval_seconds BETWEEN 10 AND 3600),
+    last_checked_at  TEXT CHECK (last_checked_at IS NULL OR ", ts_check!("last_checked_at"), "),
+    last_error       TEXT
+);
+"
+);
+
+/// Bills printed for the customer before payment is taken.
+pub const MIGRATION_V9: &str = concat!(
+    "
+CREATE TABLE prebills (
+    session_id        INTEGER PRIMARY KEY REFERENCES order_sessions (id),
+    printed_at        TEXT NOT NULL CHECK (", ts_check!("printed_at"), "),
+    discount_kind     TEXT NOT NULL CHECK (discount_kind IN ('none', 'fixed', 'percent_bps')),
+    discount_value    INTEGER NOT NULL DEFAULT 0,
+    adjustments_paise INTEGER NOT NULL DEFAULT 0,
+    grand_total_paise INTEGER NOT NULL,
+    customer_name     TEXT,
+    customer_phone    TEXT,
+    customer_gstin    TEXT,
+    customer_address  TEXT
+);
+"
+);
+
 /// `(version, sql)` in order. Index `n` holds the migration to version `n + 1`.
 pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
@@ -497,4 +590,7 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
     (6, MIGRATION_V6),
+    (7, MIGRATION_V7),
+    (8, MIGRATION_V8),
+    (9, MIGRATION_V9),
 ];

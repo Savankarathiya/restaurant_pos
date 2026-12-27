@@ -304,9 +304,79 @@ pub struct PrintSettings {
     pub silent_print: bool,
     pub bill_printer: String,
     pub kot_printer: String,
+    /// Send ESC/POS commands straight to the chosen thermal printer.
+    #[serde(default)]
+    pub escpos: bool,
+    #[serde(default = "yes")]
+    pub auto_cut: bool,
+    #[serde(default = "yes")]
+    pub show_logo: bool,
+    #[serde(default)]
+    pub upi_id: String,
+    #[serde(default)]
+    pub upi_qr_mode: UpiQrMode,
+    #[serde(default)]
+    pub aggregator_print_on_accept: bool,
 }
 
-fn clean_printer(value: &str) -> Result<String> {
+fn yes() -> bool {
+    true
+}
+
+/// When a UPI payment QR code is printed on a bill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpiQrMode {
+    Off,
+    /// Only on bills paid by UPI, for the UPI amount.
+    #[default]
+    UpiOnly,
+    /// On every bill, for the grand total.
+    Always,
+}
+
+impl UpiQrMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            UpiQrMode::Off => "off",
+            UpiQrMode::UpiOnly => "upi_only",
+            UpiQrMode::Always => "always",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(UpiQrMode::Off),
+            "upi_only" => Some(UpiQrMode::UpiOnly),
+            "always" => Some(UpiQrMode::Always),
+            _ => None,
+        }
+    }
+}
+
+fn clean_upi_id(value: &str) -> Result<String> {
+    let id = value.trim();
+    if id.is_empty() {
+        return Ok(String::new());
+    }
+    let valid = match id.split_once('@') {
+        Some((user, handle)) => {
+            (2..=256).contains(&user.len())
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                && (2..=64).contains(&handle.len())
+                && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        }
+        None => false,
+    };
+    if !valid {
+        return invalid("enter the UPI ID like name@bank");
+    }
+    Ok(id.to_string())
+}
+
+pub(crate) fn clean_printer(value: &str) -> Result<String> {
     let name = value.trim();
     if name.len() > 220 {
         return invalid("printer name is too long");
@@ -318,10 +388,11 @@ fn clean_printer(value: &str) -> Result<String> {
 }
 
 pub fn load_print_settings(conn: &Connection) -> Result<PrintSettings> {
-    Ok(conn.query_row(
+    let mut settings = conn.query_row(
         "SELECT paper_width_mm, print_font_size_pt, print_margin_mm, print_show_customer,
                 print_show_sac, print_show_footer, print_mark_duplicate, bill_copies, kot_copies,
-                silent_print, bill_printer, kot_printer
+                silent_print, bill_printer, kot_printer, escpos_print, auto_cut, print_show_logo,
+                upi_id, aggregator_print_on_accept
          FROM shop_settings WHERE id = 1",
         [],
         |row| {
@@ -338,9 +409,20 @@ pub fn load_print_settings(conn: &Connection) -> Result<PrintSettings> {
                 silent_print: row.get(9)?,
                 bill_printer: row.get(10)?,
                 kot_printer: row.get(11)?,
+                escpos: row.get(12)?,
+                auto_cut: row.get(13)?,
+                show_logo: row.get(14)?,
+                upi_id: row.get(15)?,
+                upi_qr_mode: UpiQrMode::default(),
+                aggregator_print_on_accept: row.get(16)?,
             })
         },
-    )?)
+    )?;
+    let mode: String =
+        conn.query_row("SELECT upi_qr_mode FROM shop_settings WHERE id = 1", [], |row| row.get(0))?;
+    settings.upi_qr_mode = UpiQrMode::parse(&mode)
+        .ok_or_else(|| DbError::Invalid(format!("unknown UPI QR mode {mode:?}")))?;
+    Ok(settings)
 }
 
 pub fn save_print_settings(conn: &Connection, settings: &PrintSettings, now: &str) -> Result<()> {
@@ -363,15 +445,24 @@ pub fn save_print_settings(conn: &Connection, settings: &PrintSettings, now: &st
     }
     let bill_printer = clean_printer(&s.bill_printer)?;
     let kot_printer = clean_printer(&s.kot_printer)?;
+    let upi_id = clean_upi_id(&s.upi_id)?;
     if s.silent_print && bill_printer.is_empty() {
         return invalid("choose a bill printer before turning on silent printing");
+    }
+    if s.escpos && bill_printer.is_empty() {
+        return invalid("choose a bill printer before turning on thermal printing");
+    }
+    if s.escpos && s.paper_width_mm > 120 {
+        return invalid("thermal printing needs receipt paper of 120 mm or narrower");
     }
     conn.execute(
         "UPDATE shop_settings
          SET paper_width_mm = ?1, print_font_size_pt = ?2, print_margin_mm = ?3,
              print_show_customer = ?4, print_show_sac = ?5, print_show_footer = ?6,
              print_mark_duplicate = ?7, bill_copies = ?8, kot_copies = ?9,
-             silent_print = ?10, bill_printer = ?11, kot_printer = ?12
+             silent_print = ?10, bill_printer = ?11, kot_printer = ?12,
+             escpos_print = ?13, auto_cut = ?14, print_show_logo = ?15, upi_id = ?16,
+             upi_qr_mode = ?17, aggregator_print_on_accept = ?18
          WHERE id = 1",
         params![
             s.paper_width_mm,
@@ -386,8 +477,39 @@ pub fn save_print_settings(conn: &Connection, settings: &PrintSettings, now: &st
             s.silent_print,
             bill_printer,
             kot_printer,
+            s.escpos,
+            s.auto_cut,
+            s.show_logo,
+            upi_id,
+            s.upi_qr_mode.as_str(),
+            s.aggregator_print_on_accept,
         ],
     )?;
+    touch(conn, now)
+}
+
+const MAX_LOGO_BYTES: usize = 512 * 1024;
+
+/// The bill logo as base64 PNG, or an empty string.
+pub fn load_logo(conn: &Connection) -> Result<String> {
+    Ok(conn.query_row("SELECT logo_png FROM shop_settings WHERE id = 1", [], |row| row.get(0))?)
+}
+
+/// Saves a base64 PNG logo. An empty string removes it.
+pub fn save_logo(conn: &Connection, logo: &str, now: &str) -> Result<()> {
+    require_timestamp(now)?;
+    let logo = logo.trim();
+    let logo = logo.strip_prefix("data:image/png;base64,").unwrap_or(logo);
+    if !logo.is_empty() {
+        if logo.len() > MAX_LOGO_BYTES * 4 / 3 + 4 {
+            return invalid("the logo is too large; use an image under 512 KB");
+        }
+        let image = crate::escpos::decode_logo(logo).map_err(DbError::Invalid)?;
+        if image.width > 1024 || image.height > 1024 {
+            return invalid("the logo can be at most 1024 by 1024 pixels");
+        }
+    }
+    conn.execute("UPDATE shop_settings SET logo_png = ?1 WHERE id = 1", params![logo])?;
     touch(conn, now)
 }
 

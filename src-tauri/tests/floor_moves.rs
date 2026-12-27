@@ -1,7 +1,7 @@
 mod common;
 
 use restaurant_pos_lib::db::{
-    self, Payment, PaymentPart, SessionKind, SessionStatus, TableStatus,
+    self, LinePick, Payment, PaymentPart, SessionKind, SessionStatus, TableStatus,
 };
 use restaurant_pos_lib::gst::{Discount, GstPriceMode};
 use rusqlite::Connection;
@@ -243,4 +243,113 @@ fn move_note_is_skipped_when_kots_are_off() {
     let session = dine_in(&conn, t1);
     assert!(db::move_session(&conn, session, t2, LATER).unwrap().is_none());
     assert_eq!(status(&conn, t2), TableStatus::Occupied);
+}
+
+#[test]
+fn split_bill_leaves_the_rest_on_the_table_and_can_be_returned() {
+    let conn = shop();
+    let m = menu(&conn);
+    let t1 = table(&conn, "T1");
+    let session = dine_in(&conn, t1);
+    db::add_menu_item_to_session(&conn, session, m.dosa, 2, NOW).unwrap();
+    db::add_menu_item_to_session(&conn, session, m.coffee, 1, NOW).unwrap();
+    db::create_kot(&conn, session, NOW).unwrap();
+    let coffee = db::get_session(&conn, session)
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| line.item_name == "Filter Coffee")
+        .unwrap();
+
+    let child = db::split_bill(
+        &conn,
+        session,
+        &[LinePick { line_id: coffee.id, quantity: 1 }],
+        LATER,
+    )
+    .unwrap();
+    let parent = db::get_session(&conn, session).unwrap();
+    assert_eq!(parent.lines.len(), 1);
+    assert_eq!(parent.lines[0].item_name, "Masala Dosa");
+    let split = db::get_session(&conn, child).unwrap();
+    assert_eq!(split.split_from_session_id, Some(session));
+    assert_eq!(split.table_name.as_deref(), Some("T1"));
+    assert_eq!(split.lines[0].quantity, 1);
+    assert!(db::pending_kot_lines(&conn, session).unwrap().is_empty());
+    assert!(db::pending_kot_lines(&conn, child).unwrap().is_empty());
+    assert_eq!(status(&conn, t1), TableStatus::Occupied);
+    assert_eq!(
+        db::list_dining_tables(&conn).unwrap()[0].open_session_id,
+        Some(session)
+    );
+    assert!(db::cancel_session(&conn, session, Some("guests left"), LATER).is_err());
+
+    let bill = db::finalize_bill(&conn, child, Discount::None, 0, Payment::cash(4_200), LATER).unwrap();
+    assert_eq!(bill.totals.grand_total, 4_200);
+    assert_eq!(status(&conn, t1), TableStatus::Occupied);
+    let again = db::split_bill(
+        &conn,
+        session,
+        &[LinePick {
+            line_id: parent.lines[0].id,
+            quantity: 1,
+        }],
+        LATER,
+    )
+    .unwrap();
+    db::cancel_session(&conn, again, None, LATER).unwrap();
+    let restored = db::get_session(&conn, session).unwrap();
+    assert_eq!(restored.lines.iter().map(|line| line.quantity).sum::<i64>(), 2);
+    assert!(db::pending_kot_lines(&conn, session).unwrap().is_empty());
+
+    let all = db::get_session(&conn, session).unwrap().lines[0].id;
+    assert!(db::split_bill(&conn, session, &[LinePick { line_id: all, quantity: 2 }], LATER).is_err());
+}
+
+#[test]
+fn moving_items_to_a_free_or_occupied_table_keeps_kitchen_quantities() {
+    let conn = shop();
+    let m = menu(&conn);
+    let t1 = table(&conn, "T1");
+    let t2 = table(&conn, "T2");
+    let t3 = table(&conn, "T3");
+    let source = dine_in(&conn, t1);
+    db::add_menu_item_to_session(&conn, source, m.dosa, 2, NOW).unwrap();
+    db::create_kot(&conn, source, NOW).unwrap();
+    let dosa = db::get_session(&conn, source).unwrap().lines[0].id;
+
+    let (dest, notes) = db::move_order_lines(
+        &conn,
+        source,
+        t2,
+        &[LinePick { line_id: dosa, quantity: 1 }],
+        LATER,
+    )
+    .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(db::get_session(&conn, source).unwrap().lines[0].quantity, 1);
+    assert_eq!(db::get_session(&conn, dest).unwrap().lines[0].quantity, 1);
+    assert!(db::pending_kot_lines(&conn, source).unwrap().is_empty());
+    assert!(db::pending_kot_lines(&conn, dest).unwrap().is_empty());
+    assert_eq!(status(&conn, t1), TableStatus::Occupied);
+    assert_eq!(status(&conn, t2), TableStatus::Occupied);
+
+    let other = dine_in(&conn, t3);
+    db::add_menu_item_to_session(&conn, other, m.coffee, 1, NOW).unwrap();
+    let left = db::get_session(&conn, source).unwrap().lines[0].id;
+    let (into, _) = db::move_order_lines(
+        &conn,
+        source,
+        t3,
+        &[LinePick { line_id: left, quantity: 1 }],
+        LATER,
+    )
+    .unwrap();
+    assert_eq!(into, other);
+    assert_eq!(db::get_session(&conn, source).unwrap().status, SessionStatus::Cancelled);
+    assert_eq!(status(&conn, t1), TableStatus::Free);
+    let merged = db::get_session(&conn, other).unwrap();
+    assert_eq!(merged.lines.len(), 2);
+    assert!(db::pending_kot_lines(&conn, other).unwrap().iter().any(|line| line.item_name == "Filter Coffee"));
+    assert!(!db::pending_kot_lines(&conn, other).unwrap().iter().any(|line| line.item_name == "Masala Dosa"));
 }

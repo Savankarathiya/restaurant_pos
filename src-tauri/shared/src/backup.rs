@@ -10,7 +10,51 @@
 //! key. Further slots (e.g. a vendor master key) can be added without changing
 //! the format.
 
-use super::{BackupError, BackupKind, Result};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    Settings,
+    Orders,
+}
+
+impl BackupKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackupKind::Settings => "settings",
+            BackupKind::Orders => "orders",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BackupError {
+    WrongSecret,
+    Damaged,
+    NotABackup(String),
+    Invalid(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackupError::WrongSecret => write!(f, "wrong backup password or recovery key"),
+            BackupError::Damaged => write!(f, "the backup file is damaged or has been altered"),
+            BackupError::NotABackup(msg) | BackupError::Invalid(msg) => write!(f, "{msg}"),
+            BackupError::Io(err) => write!(f, "file error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+impl From<std::io::Error> for BackupError {
+    fn from(err: std::io::Error) -> Self {
+        BackupError::Io(err)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, BackupError>;
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -78,6 +122,9 @@ impl Default for KdfParams {
 pub enum SlotKind {
     Password,
     Recovery,
+    /// Opened only by the vendor's private backup key. `salt` holds the
+    /// one-time public key used to seal it.
+    Vendor,
 }
 
 /// The backup key sealed under a key derived (Argon2id) from a secret.
@@ -127,6 +174,9 @@ impl KeySlot {
 
     /// The backup key, if `secret` is right for this slot.
     pub fn open(&self, secret: &str) -> Option<BackupKey> {
+        if self.kind == SlotKind::Vendor {
+            return None;
+        }
         let salt = from_hex(&self.salt)?;
         let nonce = from_hex(&self.nonce)?;
         let sealed = from_hex(&self.sealed)?;
@@ -140,11 +190,100 @@ impl KeySlot {
             .ok()?;
         key.try_into().ok().map(BackupKey)
     }
+
+    /// Seals the backup key so that only the holder of the vendor's private
+    /// key can open it.
+    pub fn seal_for_vendor(vendor_public: &[u8; 32], key: &BackupKey) -> Result<Self> {
+        let once = x25519_dalek::StaticSecret::from(random::<32>());
+        let once_public = x25519_dalek::PublicKey::from(&once);
+        let vendor = x25519_dalek::PublicKey::from(*vendor_public);
+        let wrapping = vendor_wrapping_key(&once, &vendor, &once_public, &vendor)
+            .ok_or_else(|| BackupError::Invalid("the vendor backup key is not valid".into()))?;
+        let nonce: [u8; 12] = random();
+        let sealed = wrapping
+            .cipher()
+            .encrypt(Nonce::from_slice(&nonce), key.0.as_slice())
+            .map_err(|_| BackupError::Invalid("could not seal the backup key".into()))?;
+        Ok(KeySlot {
+            kind: SlotKind::Vendor,
+            kdf: KdfParams { m_kib: 0, t: 0, p: 0 },
+            salt: to_hex(once_public.as_bytes()),
+            nonce: to_hex(&nonce),
+            sealed: to_hex(&sealed),
+        })
+    }
+
+    #[cfg(feature = "vendor")]
+    pub fn open_as_vendor(&self, vendor_secret: &[u8; 32]) -> Option<BackupKey> {
+        if self.kind != SlotKind::Vendor {
+            return None;
+        }
+        let once: [u8; 32] = from_hex(&self.salt)?.try_into().ok()?;
+        let once = x25519_dalek::PublicKey::from(once);
+        let nonce = from_hex(&self.nonce).filter(|n| n.len() == 12)?;
+        let sealed = from_hex(&self.sealed)?;
+        let secret = x25519_dalek::StaticSecret::from(*vendor_secret);
+        let vendor = x25519_dalek::PublicKey::from(&secret);
+        let wrapping = vendor_wrapping_key(&secret, &once, &once, &vendor)?;
+        let key = wrapping
+            .cipher()
+            .decrypt(Nonce::from_slice(&nonce), sealed.as_slice())
+            .ok()?;
+        key.try_into().ok().map(BackupKey)
+    }
+}
+
+fn vendor_wrapping_key(
+    mine: &x25519_dalek::StaticSecret,
+    theirs: &x25519_dalek::PublicKey,
+    once: &x25519_dalek::PublicKey,
+    vendor: &x25519_dalek::PublicKey,
+) -> Option<BackupKey> {
+    use blake2::{Blake2s256, Digest};
+    let shared = mine.diffie_hellman(theirs);
+    if !shared.was_contributory() {
+        return None;
+    }
+    let mut hash = Blake2s256::new();
+    hash.update(b"restaurent-pos vendor backup slot v1");
+    hash.update(shared.as_bytes());
+    hash.update(once.as_bytes());
+    hash.update(vendor.as_bytes());
+    Some(BackupKey(hash.finalize().into()))
+}
+
+/// Re-seals a backup that has a vendor slot under `recovery`, keeping its
+/// contents. Used by the vendor tool when a restaurant lost both secrets.
+#[cfg(feature = "vendor")]
+pub fn rescue_file(bytes: &[u8], vendor_secret: &[u8; 32], recovery: &str) -> Result<Vec<u8>> {
+    let parsed = parse(bytes)?;
+    let key = parsed
+        .header
+        .slots
+        .iter()
+        .find_map(|slot| slot.open_as_vendor(vendor_secret))
+        .ok_or_else(|| {
+            BackupError::Invalid("this backup does not allow vendor recovery with that key".into())
+        })?;
+    let plaintext = decrypt(&parsed, &key)?;
+    let mut slots: Vec<KeySlot> =
+        parsed.header.slots.iter().filter(|s| s.kind == SlotKind::Vendor).cloned().collect();
+    slots.insert(0, KeySlot::seal(SlotKind::Recovery, recovery, &key)?);
+    seal_file(
+        NewFile {
+            kind: parsed.header.kind,
+            created_at: &parsed.header.created_at,
+            schema_version: parsed.header.schema_version,
+            slots: &slots,
+        },
+        &key,
+        &plaintext,
+    )
 }
 
 fn slot_secret(kind: SlotKind, secret: &str) -> String {
     match kind {
-        SlotKind::Password => secret.to_string(),
+        SlotKind::Password | SlotKind::Vendor => secret.to_string(),
         SlotKind::Recovery => normalize_recovery_key(secret),
     }
 }

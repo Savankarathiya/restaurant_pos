@@ -1,3 +1,4 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
 import { formatPaise } from "../money.js";
 import { printSavedBill } from "../print.js";
@@ -65,7 +66,7 @@ export async function renderBillDetail(app, billId) {
   const detail = await attempt(() => api.getBillDetail(billId));
   if (!detail) return;
   const { bill, kind, table_name, lines, print_count } = detail;
-  const printable = bill.totals.tax_mode !== "aggregator_eco";
+  const printable = access.has("printing");
   const customer = bill.customer;
 
   const fact = (label, value) =>
@@ -116,6 +117,7 @@ export async function renderBillDetail(app, billId) {
                 .join(", ")
             : bill.payment_label,
         ),
+        fact("Cashier", detail.staff_name),
         fact("Customer", customer?.name),
         fact("Customer phone", customer?.phone),
         fact("Customer GSTIN", customer?.gstin),

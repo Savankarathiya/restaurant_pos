@@ -1,6 +1,7 @@
 //! Local link for a phone or tablet on the restaurant Wi-Fi. The POS listens
 //! on the LAN; the other device opens the page and sends aggregator orders.
-//! A live Swiggy or Zomato pull is not available until partner access exists.
+//! The tablet can also pull an order feed with its own internet connection and
+//! relay the orders to the POS.
 
 use std::io::Read;
 use std::net::UdpSocket;
@@ -10,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server, StatusCode};
 
-const MAX_BODY: usize = 64 * 1024;
+const MAX_BODY: usize = 512 * 1024;
 
 pub struct IntakeServer {
     stop: Arc<AtomicBool>,
@@ -115,8 +116,21 @@ pub fn lan_addresses() -> Vec<String> {
     found
 }
 
-pub fn tablet_page() -> &'static str {
-    TABLET_PAGE
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn tablet_page(channels: &[crate::db::AggregatorChannel]) -> String {
+    let options: String = channels
+        .iter()
+        .filter(|c| c.enabled)
+        .map(|c| format!("<option value=\"{}\">{}</option>", escape_html(&c.code), escape_html(&c.label)))
+        .collect();
+    TABLET_PAGE.replace("{{CHANNELS}}", &options)
 }
 
 const TABLET_PAGE: &str = r#"<!doctype html>
@@ -144,10 +158,7 @@ const TABLET_PAGE: &str = r#"<!doctype html>
     <form id="order">
       <label>Pairing code <input name="pairing_code" inputmode="numeric" maxlength="6" required></label>
       <label>Channel
-        <select name="channel">
-          <option value="swiggy">Swiggy</option>
-          <option value="zomato">Zomato</option>
-        </select>
+        <select name="channel">{{CHANNELS}}</select>
       </label>
       <label>Order number <input name="external_order_id" required></label>
       <div id="lines"></div>
@@ -156,6 +167,16 @@ const TABLET_PAGE: &str = r#"<!doctype html>
       <button type="submit">Send to POS</button>
     </form>
     <p id="msg" class="msg"></p>
+    <details>
+      <summary>Relay a live order feed</summary>
+      <p>Use this when only this device has internet. It checks the feed every 30 seconds and sends new orders to the POS. Keep this page open. The feed address and API key stay on this device.</p>
+      <label>Pairing code <input id="relay-code" inputmode="numeric" maxlength="6"></label>
+      <label>Channel <select id="relay-channel">{{CHANNELS}}</select></label>
+      <label>Feed address <input id="relay-url" inputmode="url" placeholder="https://"></label>
+      <label>API key <input id="relay-key" type="password" autocomplete="off"></label>
+      <button type="button" id="relay-toggle">Start relay</button>
+      <p id="relay-msg" class="msg"></p>
+    </details>
   </main>
   <script>
     const lines = document.getElementById("lines");
@@ -196,6 +217,63 @@ const TABLET_PAGE: &str = r#"<!doctype html>
         msg.textContent = String(err);
         msg.className = "msg bad";
       }
+    };
+
+    const byId = (id) => document.getElementById(id);
+    const relayFields = ["relay-code", "relay-channel", "relay-url", "relay-key"];
+    for (const id of relayFields) {
+      const saved = sessionStorage.getItem(id);
+      if (saved !== null) byId(id).value = saved;
+    }
+    let relayTimer = null;
+    let relayBusy = false;
+    async function relayOnce() {
+      if (relayBusy) return;
+      relayBusy = true;
+      const msg = byId("relay-msg");
+      try {
+        const key = byId("relay-key").value.trim();
+        const headers = { Accept: "application/json" };
+        if (key) headers.Authorization = "Bearer " + key;
+        const feed = await fetch(byId("relay-url").value.trim(), { headers, redirect: "error" });
+        if (!feed.ok) throw new Error("The order feed answered with error " + feed.status);
+        const orders = await feed.json();
+        const response = await fetch("/api/feed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pairing_code: byId("relay-code").value,
+            channel: byId("relay-channel").value,
+            feed: orders,
+          }),
+        });
+        msg.textContent = new Date().toLocaleTimeString() + ": " + (await response.text());
+        msg.className = response.ok ? "msg good" : "msg bad";
+      } catch (err) {
+        msg.textContent = "Cannot relay orders: " + (err.message || err);
+        msg.className = "msg bad";
+      } finally {
+        relayBusy = false;
+      }
+    }
+    byId("relay-toggle").onclick = () => {
+      if (relayTimer) {
+        clearInterval(relayTimer);
+        relayTimer = null;
+        byId("relay-toggle").textContent = "Start relay";
+        byId("relay-msg").textContent = "Relay stopped.";
+        byId("relay-msg").className = "msg";
+        return;
+      }
+      if (!byId("relay-url").value.trim().startsWith("https://")) {
+        byId("relay-msg").textContent = "Enter an https:// address for the order feed.";
+        byId("relay-msg").className = "msg bad";
+        return;
+      }
+      for (const id of relayFields) sessionStorage.setItem(id, byId(id).value);
+      byId("relay-toggle").textContent = "Stop relay";
+      relayOnce();
+      relayTimer = setInterval(relayOnce, 30000);
     };
   </script>
 </body>

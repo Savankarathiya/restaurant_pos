@@ -1,17 +1,19 @@
+import { access } from "../access.js";
 import { api } from "../api.js";
 import { formatPaise, paiseToInput, parseRupees } from "../money.js";
 import { attempt, el, fill, toast } from "../ui.js";
 
 export async function renderMenu(app) {
   const data = await attempt(async () => {
-    const [categories, items] = await Promise.all([
+    const [categories, items, stations] = await Promise.all([
       api.listCategories(),
       api.listMenuItems(false),
+      access.has("printing") ? api.listKitchenStations() : [],
     ]);
-    return { categories, items };
+    return { categories, items, stations };
   });
   if (!data) return;
-  const { categories, items } = data;
+  const { categories, items, stations } = data;
   let editingItemId = null;
   let editingCategoryId = null;
 
@@ -160,6 +162,37 @@ export async function renderMenu(app) {
           },
         },
         "Rename",
+      ),
+      stationSelect(category),
+    );
+  }
+
+  function stationSelect(category) {
+    const choices = stations.filter((s) => s.active || s.id === category.kitchen_station_id);
+    if (!choices.length) return null;
+    return el(
+      "label",
+      { class: "station-pick muted" },
+      "KOT station",
+      el(
+        "select",
+        {
+          onchange: async (e) => {
+            const id = e.target.value ? Number(e.target.value) : null;
+            const done = await attempt(() => api.setCategoryStation(category.id, id));
+            if (done === undefined) return;
+            category.kitchen_station_id = id;
+            toast(`KOT station saved for ${category.name}`);
+          },
+        },
+        el("option", { value: "", selected: !category.kitchen_station_id }, "Default KOT printer"),
+        choices.map((s) =>
+          el(
+            "option",
+            { value: String(s.id), selected: s.id === category.kitchen_station_id },
+            s.active ? s.name : `${s.name} (off)`,
+          ),
+        ),
       ),
     );
   }

@@ -3,7 +3,7 @@ use super::{
     Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +95,7 @@ pub struct DiningTable {
     pub opened_at: Option<String>,
     pub line_count: i64,
     pub items_subtotal_paise: i64,
+    pub bill_printed: bool,
 }
 
 pub fn add_dining_table(conn: &Connection, name: &str, seats: i64) -> Result<i64> {
@@ -127,7 +128,8 @@ pub fn update_dining_table(conn: &Connection, table_id: i64, name: &str, seats: 
 fn open_session_on_table(conn: &Connection, table_id: i64) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT id FROM order_sessions WHERE table_id = ?1 AND status = 'open'",
+            "SELECT id FROM order_sessions
+             WHERE table_id = ?1 AND status = 'open' AND split_from_session_id IS NULL",
             params![table_id],
             |row| row.get(0),
         )
@@ -169,9 +171,11 @@ pub fn list_dining_tables(conn: &Connection) -> Result<Vec<DiningTable>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.name, t.seats, t.status, s.id, s.opened_at,
                 (SELECT COUNT(*) FROM order_lines l WHERE l.session_id = s.id),
-                (SELECT COALESCE(SUM(line_total_paise), 0) FROM order_lines l WHERE l.session_id = s.id)
+                (SELECT COALESCE(SUM(line_total_paise), 0) FROM order_lines l WHERE l.session_id = s.id),
+                EXISTS(SELECT 1 FROM prebills p WHERE p.session_id = s.id)
          FROM dining_tables t
          LEFT JOIN order_sessions s ON s.table_id = t.id AND s.status = 'open'
+            AND s.split_from_session_id IS NULL
          ORDER BY t.name COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -186,6 +190,7 @@ pub fn list_dining_tables(conn: &Connection) -> Result<Vec<DiningTable>> {
                 opened_at: row.get(5)?,
                 line_count: row.get(6)?,
                 items_subtotal_paise: row.get(7)?,
+                bill_printed: row.get(8)?,
             },
         ))
     })?;
@@ -274,7 +279,11 @@ pub(super) fn release_table(conn: &Connection, session_id: i64) -> Result<()> {
     conn.execute(
         "UPDATE dining_tables SET status = 'free'
          WHERE status = 'occupied'
-           AND id = (SELECT table_id FROM order_sessions WHERE id = ?1)",
+           AND id = (SELECT table_id FROM order_sessions WHERE id = ?1)
+           AND NOT EXISTS (
+                SELECT 1 FROM order_sessions
+                WHERE table_id = dining_tables.id AND status = 'open' AND id <> ?1
+           )",
         params![session_id],
     )?;
     Ok(())
@@ -427,6 +436,14 @@ pub fn cancel_session(
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let tx = conn.unchecked_transaction()?;
     require_open_session(&tx, session_id)?;
+    if split_parent(&tx, session_id)?.is_some() {
+        return_split(&tx, session_id, now)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    if open_split_child(&tx, session_id)?.is_some() {
+        return invalid("return or bill the split items before cancelling this order");
+    }
     let has_lines = !session_line_totals(&tx, session_id)?.is_empty();
     let reason_required = load_operation_settings(&tx)?.cancel_reason_required;
     if has_lines && reason_required && reason.is_none() {
@@ -482,13 +499,16 @@ pub struct SessionView {
     pub bill_id: Option<i64>,
     pub items_subtotal_paise: i64,
     pub lines: Vec<OrderLine>,
+    pub split_from_session_id: Option<i64>,
+    pub prebill: Option<super::Prebill>,
 }
 
 pub fn get_session(conn: &Connection, session_id: i64) -> Result<SessionView> {
     let row = conn
         .query_row(
             "SELECT s.kind, s.status, s.table_id, t.name, s.opened_at, s.closed_at, s.cancel_reason,
-                    (SELECT b.id FROM bills b WHERE b.session_id = s.id)
+                    (SELECT b.id FROM bills b WHERE b.session_id = s.id),
+                    s.split_from_session_id
              FROM order_sessions s LEFT JOIN dining_tables t ON t.id = s.table_id
              WHERE s.id = ?1",
             params![session_id],
@@ -502,12 +522,22 @@ pub fn get_session(conn: &Connection, session_id: i64) -> Result<SessionView> {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((kind, status, table_id, table_name, opened_at, closed_at, cancel_reason, bill_id)) =
-        row
+    let Some((
+        kind,
+        status,
+        table_id,
+        table_name,
+        opened_at,
+        closed_at,
+        cancel_reason,
+        bill_id,
+        split_from_session_id,
+    )) = row
     else {
         return invalid(format!("session {session_id} does not exist"));
     };
@@ -524,6 +554,8 @@ pub fn get_session(conn: &Connection, session_id: i64) -> Result<SessionView> {
         bill_id,
         items_subtotal_paise: lines.iter().map(|l| l.line_total_paise).sum(),
         lines,
+        split_from_session_id,
+        prebill: super::get_prebill(conn, session_id)?,
     })
 }
 
@@ -535,13 +567,17 @@ pub struct SessionSummary {
     pub opened_at: String,
     pub line_count: i64,
     pub items_subtotal_paise: i64,
+    pub split_from_session_id: Option<i64>,
+    pub bill_printed: bool,
 }
 
 pub fn list_open_sessions(conn: &Connection) -> Result<Vec<SessionSummary>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, s.kind, t.name, s.opened_at,
                 (SELECT COUNT(*) FROM order_lines l WHERE l.session_id = s.id),
-                (SELECT COALESCE(SUM(line_total_paise), 0) FROM order_lines l WHERE l.session_id = s.id)
+                (SELECT COALESCE(SUM(line_total_paise), 0) FROM order_lines l WHERE l.session_id = s.id),
+                s.split_from_session_id,
+                EXISTS(SELECT 1 FROM prebills p WHERE p.session_id = s.id)
          FROM order_sessions s LEFT JOIN dining_tables t ON t.id = s.table_id
          WHERE s.status = 'open'
          ORDER BY s.opened_at, s.id",
@@ -556,6 +592,8 @@ pub fn list_open_sessions(conn: &Connection) -> Result<Vec<SessionSummary>> {
                 opened_at: row.get(3)?,
                 line_count: row.get(4)?,
                 items_subtotal_paise: row.get(5)?,
+                split_from_session_id: row.get(6)?,
+                bill_printed: row.get(7)?,
             },
         ))
     })?;
@@ -708,4 +746,347 @@ pub fn merge_sessions(
     )?;
     tx.commit()?;
     Ok((into_session, note))
+}
+
+/// One line, or part of a line, chosen for a split bill or an item move.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LinePick {
+    pub line_id: i64,
+    pub quantity: i64,
+}
+
+fn split_parent(conn: &Connection, session_id: i64) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT split_from_session_id FROM order_sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn open_split_child(conn: &Connection, session_id: i64) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM order_sessions
+         WHERE split_from_session_id = ?1 AND status = 'open'",
+        params![session_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn session_place(conn: &Connection, session_id: i64) -> Result<String> {
+    let (kind, table): (String, Option<String>) = conn.query_row(
+        "SELECT s.kind, t.name FROM order_sessions s
+         LEFT JOIN dining_tables t ON t.id = s.table_id WHERE s.id = ?1",
+        params![session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(match (kind.as_str(), table) {
+        ("dine_in", Some(name)) => name,
+        ("takeaway", _) => format!("Takeaway #{session_id}"),
+        _ => format!("Order #{session_id}"),
+    })
+}
+
+fn sent_quantity(conn: &Connection, session_id: i64, item_name: &str) -> Result<i64> {
+    Ok(super::kot_sent_quantities(conn, session_id)?
+        .into_iter()
+        .find(|line| line.item_name == item_name)
+        .map(|line| line.quantity_delta)
+        .unwrap_or(0))
+}
+
+/// Moves kitchen credit for quantity already sent, so neither side resends or
+/// cancels food that is only changing bill or table.
+fn transfer_kot_credit(
+    conn: &Connection,
+    from_session: i64,
+    to_session: i64,
+    item_name: &str,
+    quantity: i64,
+    now: &str,
+) -> Result<()> {
+    if !load_operation_settings(conn)?.kot_enabled {
+        return Ok(());
+    }
+    let already = quantity.min(sent_quantity(conn, from_session, item_name)?.max(0));
+    if already <= 0 {
+        return Ok(());
+    }
+    super::insert_kot(
+        conn,
+        from_session,
+        Some("Quantity moved"),
+        &[super::KotLine {
+            item_name: item_name.to_string(),
+            quantity_delta: -already,
+        }],
+        now,
+    )?;
+    super::insert_kot(
+        conn,
+        to_session,
+        Some("Already sent"),
+        &[super::KotLine {
+            item_name: item_name.to_string(),
+            quantity_delta: already,
+        }],
+        now,
+    )?;
+    Ok(())
+}
+
+fn add_moved_line(
+    conn: &Connection,
+    session_id: i64,
+    line: &OrderLine,
+    quantity: i64,
+    now: &str,
+) -> Result<()> {
+    let existing: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, quantity FROM order_lines
+             WHERE session_id = ?1 AND menu_item_id IS ?2 AND item_name = ?3
+               AND unit_price_paise = ?4
+             ORDER BY id LIMIT 1",
+            params![session_id, line.menu_item_id, line.item_name, line.unit_price_paise],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((id, current)) => {
+            let quantity = current + quantity;
+            let total = line_total(quantity, line.unit_price_paise)?;
+            conn.execute(
+                "UPDATE order_lines SET quantity = ?2, line_total_paise = ?3 WHERE id = ?1",
+                params![id, quantity, total],
+            )?;
+        }
+        None => {
+            let total = line_total(quantity, line.unit_price_paise)?;
+            conn.execute(
+                "INSERT INTO order_lines
+                    (session_id, menu_item_id, item_name, quantity, unit_price_paise, line_total_paise, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    session_id,
+                    line.menu_item_id,
+                    line.item_name,
+                    quantity,
+                    line.unit_price_paise,
+                    total,
+                    now
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn take_picks(
+    conn: &Connection,
+    session_id: i64,
+    picks: &[LinePick],
+    leave_some: bool,
+) -> Result<Vec<(OrderLine, i64)>> {
+    if picks.is_empty() {
+        return invalid("choose at least one item");
+    }
+    let lines = list_order_lines(conn, session_id)?;
+    let mut chosen = Vec::new();
+    let mut seen = Vec::new();
+    let mut moving = 0i64;
+    let total_qty: i64 = lines.iter().map(|line| line.quantity).sum();
+    for pick in picks {
+        if pick.quantity <= 0 {
+            return invalid("quantity must be positive");
+        }
+        if seen.contains(&pick.line_id) {
+            return invalid("the same item was chosen twice");
+        }
+        seen.push(pick.line_id);
+        let line = lines
+            .iter()
+            .find(|line| line.id == pick.line_id)
+            .ok_or_else(|| DbError::Invalid("that item is not on this order".into()))?;
+        if pick.quantity > line.quantity {
+            return invalid(format!("only {} {} on this order", line.quantity, line.item_name));
+        }
+        moving += pick.quantity;
+        chosen.push((line.clone(), pick.quantity));
+    }
+    if leave_some && moving >= total_qty {
+        return invalid("leave at least one item on this order, or bill the whole order");
+    }
+    Ok(chosen)
+}
+
+fn apply_picks(
+    conn: &Connection,
+    from_session: i64,
+    to_session: i64,
+    chosen: &[(OrderLine, i64)],
+    now: &str,
+) -> Result<()> {
+    for (line, quantity) in chosen {
+        transfer_kot_credit(conn, from_session, to_session, &line.item_name, *quantity, now)?;
+        if *quantity == line.quantity {
+            conn.execute("DELETE FROM order_lines WHERE id = ?1", params![line.id])?;
+        } else {
+            let left = line.quantity - quantity;
+            let total = line_total(left, line.unit_price_paise)?;
+            conn.execute(
+                "UPDATE order_lines SET quantity = ?2, line_total_paise = ?3 WHERE id = ?1",
+                params![line.id, left, total],
+            )?;
+        }
+        add_moved_line(conn, to_session, line, *quantity, now)?;
+    }
+    Ok(())
+}
+
+fn close_empty_source(conn: &Connection, session_id: i64, reason: &str, now: &str) -> Result<()> {
+    if !session_line_totals(conn, session_id)?.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE order_sessions SET status = 'cancelled', closed_at = ?2, cancel_reason = ?3
+         WHERE id = ?1",
+        params![session_id, now, reason],
+    )?;
+    release_table(conn, session_id)
+}
+
+fn return_split(conn: &Connection, session_id: i64, now: &str) -> Result<()> {
+    let parent = split_parent(conn, session_id)?
+        .ok_or_else(|| DbError::Invalid("this order is not a split bill".into()))?;
+    require_open_session(conn, parent)?;
+    let lines = list_order_lines(conn, session_id)?;
+    let chosen: Vec<(OrderLine, i64)> = lines.into_iter().map(|line| {
+        let quantity = line.quantity;
+        (line, quantity)
+    }).collect();
+    apply_picks(conn, session_id, parent, &chosen, now)?;
+    conn.execute(
+        "UPDATE order_sessions SET status = 'cancelled', closed_at = ?2, cancel_reason = ?3
+         WHERE id = ?1",
+        params![session_id, now, "Returned to the table"],
+    )?;
+    Ok(())
+}
+
+/// Moves the chosen items onto a new session so they can be billed separately.
+/// At least one item stays on the original order.
+pub fn split_bill(
+    conn: &Connection,
+    session_id: i64,
+    picks: &[LinePick],
+    now: &str,
+) -> Result<i64> {
+    require_timestamp(now)?;
+    let tx = conn.unchecked_transaction()?;
+    let kind = require_open_session(&tx, session_id)?;
+    if kind == SessionKind::Aggregator {
+        return invalid("an aggregator order cannot be split into restaurant bills");
+    }
+    if split_parent(&tx, session_id)?.is_some() {
+        return invalid("this bill is already a split of another order");
+    }
+    if open_split_child(&tx, session_id)?.is_some() {
+        return invalid("bill or return the current split before starting another");
+    }
+    let chosen = take_picks(&tx, session_id, picks, true)?;
+    let table_id: Option<i64> = tx.query_row(
+        "SELECT table_id FROM order_sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO order_sessions (kind, table_id, opened_at, split_from_session_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![kind.as_str(), table_id, now, session_id],
+    )?;
+    let child = tx.last_insert_rowid();
+    apply_picks(&tx, session_id, child, &chosen, now)?;
+    tx.commit()?;
+    Ok(child)
+}
+
+/// Moves chosen items from one dine-in order to another table. A free table
+/// gets a new order. An occupied table receives the items. Returns the
+/// destination session and kitchen notes to print.
+pub fn move_order_lines(
+    conn: &Connection,
+    session_id: i64,
+    table_id: i64,
+    picks: &[LinePick],
+    now: &str,
+) -> Result<(i64, Vec<i64>)> {
+    require_timestamp(now)?;
+    let tx = conn.unchecked_transaction()?;
+    let from_table = dine_in_table(&tx, session_id)?;
+    if split_parent(&tx, session_id)?.is_some() {
+        return invalid("move items from the table order, not from a split bill");
+    }
+    if open_split_child(&tx, session_id)?.is_some() {
+        return invalid("bill or return the split items before moving items");
+    }
+    if from_table == table_id {
+        return invalid("choose a different table");
+    }
+    let chosen = take_picks(&tx, session_id, picks, false)?;
+    let dest = match table_status(&tx, table_id)? {
+        TableStatus::Free => {
+            tx.execute(
+                "INSERT INTO order_sessions (kind, table_id, opened_at) VALUES ('dine_in', ?1, ?2)",
+                params![table_id, now],
+            )?;
+            let dest = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE dining_tables SET status = 'occupied' WHERE id = ?1",
+                params![table_id],
+            )?;
+            dest
+        }
+        TableStatus::Occupied => open_session_on_table(&tx, table_id)?
+            .ok_or_else(|| DbError::Invalid("that table has no open order".into()))?,
+        TableStatus::Reserved => return invalid("that table is reserved"),
+        TableStatus::Inactive => return invalid("that table is inactive"),
+    };
+    if open_split_child(&tx, dest)?.is_some() {
+        return invalid("bill or return the split items on the other table first");
+    }
+    let from_name = session_place(&tx, session_id)?;
+    let to_name = table_name(&tx, table_id)?;
+    let summary = chosen
+        .iter()
+        .map(|(line, quantity)| format!("{quantity} {}", line.item_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    apply_picks(&tx, session_id, dest, &chosen, now)?;
+    close_empty_source(
+        &tx,
+        session_id,
+        &format!("Items moved to {to_name}"),
+        now,
+    )?;
+    let mut notes = Vec::new();
+    if let Some(id) = super::record_kot_note(
+        &tx,
+        session_id,
+        &format!("{summary} moved to {to_name}"),
+        now,
+    )? {
+        notes.push(id);
+    }
+    if let Some(id) = super::record_kot_note(
+        &tx,
+        dest,
+        &format!("{summary} moved from {from_name}"),
+        now,
+    )? {
+        notes.push(id);
+    }
+    tx.commit()?;
+    Ok((dest, notes))
 }

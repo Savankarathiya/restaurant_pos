@@ -20,9 +20,13 @@ const MASTER_TABLES: &[(&str, Merge)] = &[
     ("shop_profiles", Merge::InsertMissing),
     ("payment_methods", Merge::Upsert("code")),
     ("dining_tables", Merge::Upsert("id")),
+    ("kitchen_stations", Merge::Upsert("id")),
     ("menu_categories", Merge::Upsert("id")),
     ("menu_items", Merge::Upsert("id")),
+    ("aggregator_channels", Merge::Upsert("code")),
     ("menu_item_map", Merge::Upsert("id")),
+    ("aggregator_connections", Merge::Upsert("channel")),
+    ("staff", Merge::Upsert("id")),
 ];
 
 pub fn table_exists(conn: &Connection, schema: &str, table: &str) -> Result<bool> {
